@@ -1,0 +1,5 @@
+# Findings of the secrets scan that are none, each by its fingerprint: only this line of this commit is let through.
+# The example in spec/signing-vectors.json is signed with a seed that is public on purpose and stands next to it.
+8d617bc379d38789e5d6ec46391c48c51eac972b:spec/signing-vectors.json:jwt:37
+# A public key for the fuzz test, from RFC 8032.
+8d617bc379d38789e5d6ec46391c48c51eac972b:internal/auth/fuzz_test.go:generic-api-key:23
