@@ -1,8 +1,6 @@
 package hub
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -25,12 +23,17 @@ type fixture struct {
 	t        *testing.T
 	st       *store.Store
 	hub      *Hub
-	pub      ed25519.PublicKey
+	pub      *keys.Public
 	cfg      config.Config
 	ids      map[string]int64
 	trust    float64
 	operator bool // new stations get their trust from the operator (anchors)
 	now      time.Time
+}
+
+func testKeys(ed *keys.Private) *keys.Server {
+	ml, _ := keys.Generate(keys.MLDSA87)
+	return keys.NewServer(ed, ml)
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -40,14 +43,15 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	priv, _ := keys.Generate(keys.EdDSA)
+	pub := priv.Public()
 	cfg := config.Default()
 	// Stations in these tests report the moment they join; the minimum age gets a test of its own
 	cfg.Publication.MinVoteAgeDays = 0
 	if _, err := st.AddInvitation("invitation", 1000, nil, false, t0); err != nil {
 		t.Fatal(err)
 	}
-	return &fixture{t: t, st: st, hub: New(cfg, st, priv, nil), pub: pub, cfg: cfg, ids: map[string]int64{},
+	return &fixture{t: t, st: st, hub: New(cfg, st, testKeys(priv), nil), pub: pub, cfg: cfg, ids: map[string]int64{},
 		trust: 1, operator: true, now: t0}
 }
 
@@ -57,7 +61,7 @@ func (f *fixture) station(name string) int64 {
 		return id
 	}
 	code := "invitation"
-	s, err := f.st.Join("fp-"+name, "pk-"+name, &code, true, f.trust, nil, 0, t0)
+	s, err := f.st.Join("fp-"+name, "EdDSA", "pk-"+name, &code, true, f.trust, nil, 0, t0)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -144,6 +148,12 @@ func TestCombineBuildsSignedCandidates(t *testing.T) {
 	payload, err := keys.JWSVerify(f.pub, m.JWS)
 	if err != nil || string(payload) != m.Payload {
 		t.Fatalf("signature: %v", err)
+	}
+	// The same model once more for stations with an ML-DSA-87 key: only the server's name in it differs
+	second, err := keys.JWSVerify(f.hub.keys.For(keys.MLDSA87).Public(), m.JWSMLDSA)
+	if err != nil || strings.Replace(string(second), f.hub.keys.For(keys.MLDSA87).Fingerprint(), f.pub.Fingerprint(),
+		1) != m.Payload {
+		t.Fatalf("second signature: %v", err)
 	}
 	var gm spec.GlobalModel
 	if _, err := spec.Validate(spec.DocGlobalModel, payload, &gm); err != nil {
@@ -504,8 +514,8 @@ func TestDoubtSurvivesARestart(t *testing.T) {
 	if st.FarAt == nil {
 		t.Fatal("the far anchor is not recorded as such")
 	}
-	_, key, _ := ed25519.GenerateKey(rand.Reader)
-	f.hub = New(f.cfg, f.st, key, nil) // a fresh process, 25 hours later, no combination since
+	key, _ := keys.Generate(keys.EdDSA)
+	f.hub = New(f.cfg, f.st, testKeys(key), nil) // a fresh process, 25 hours later, no combination since
 	f.now = t0.Add(25 * time.Hour)
 	f.operator, f.trust = false, 0.9
 	report(f, "r1", "p1", v, 0.1)
@@ -682,8 +692,8 @@ func TestVotesNeedAgeAndOnlyAnchorsDecide(t *testing.T) {
 	}
 	v := outcome(f.combine(t0), "1", spec.ClassAll).Version
 	cfg := config.Default()
-	_, key, _ := ed25519.GenerateKey(rand.Reader)
-	h := New(cfg, f.st, key, nil)
+	key, _ := keys.Generate(keys.EdDSA)
+	h := New(cfg, f.st, testKeys(key), nil)
 	put := func(station, profile string, global float64) {
 		r := spec.CheckReport{Kinds: map[string]spec.KindCheck{"click": {LocalErr: 0.1, GlobalErr: global,
 			MasterRecordings: 3}}}
@@ -730,19 +740,19 @@ func TestLeaveAndRejoinKeepsTrust(t *testing.T) {
 		t.Fatal(err)
 	}
 	code := "invitation"
-	again, err := f.st.Join("fp-x", "pk-x", &code, true, 0.25, nil, 0, t0.Add(2*time.Hour))
+	again, err := f.st.Join("fp-x", "EdDSA", "pk-x", &code, true, 0.25, nil, 0, t0.Add(2*time.Hour))
 	if err != nil || !near(again.Trust, 0.05) || !again.JoinedAt.Equal(t0) {
 		t.Fatalf("rejoined (was %d): %+v %v", id, again, err)
 	}
 	// Another key of the same account comes back with the account's lowest trust
 	accounted := func(int64, bool) (string, error) { return "account-xxxxxxxxxxxxxxxxx", nil }
-	first, _ := f.st.Join("fp-y", "pk-y", &code, true, 0.25, accounted, 0, t0)
+	first, _ := f.st.Join("fp-y", "EdDSA", "pk-y", &code, true, 0.25, accounted, 0, t0)
 	_ = f.st.PenalizeTrust(first.ID, 0.1, t0)
 	first, _ = f.st.Station("fp-y")
 	if err := f.st.Leave(first, t0.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	other, err := f.st.Join("fp-z", "pk-z", &code, true, 0.25, accounted, 0, t0.Add(2*time.Hour))
+	other, err := f.st.Join("fp-z", "EdDSA", "pk-z", &code, true, 0.25, accounted, 0, t0.Add(2*time.Hour))
 	if err != nil || !near(other.Trust, 0.1) {
 		t.Fatalf("the account's trust follows: %+v %v", other, err)
 	}
@@ -860,5 +870,46 @@ func TestReportGainsNeedAContributionAndAnchorFarIsRateLimited(t *testing.T) {
 	}
 	if n != 1 || !near(f.trustOf("bad"), 1) {
 		t.Fatalf("%d anchor_demoted events in five hourly runs, trust %g", n, f.trustOf("bad"))
+	}
+}
+
+// A server that gets its ML-DSA-87 key signs the models it already has with it, but never one whose stored signature
+// does not verify: that would make a changed database row valid.
+func TestSignMissing(t *testing.T) {
+	f := newFixture(t)
+	full := f.hub.keys
+	f.hub.keys = keys.NewServer(full.For(keys.EdDSA), nil) // as before the update
+	for _, s := range []string{"a", "b", "c"} {
+		f.contribute(s, "p1", "1", "usb_turntable.mm", 1)
+	}
+	v := outcome(f.combine(t0), "1", spec.ClassAll).Version
+	if m, _ := f.st.Model(v); m.JWS == "" || m.JWSMLDSA != "" {
+		t.Fatalf("one key, one signature: %+v", m)
+	}
+	if err := f.hub.SignMissing(); err != nil {
+		t.Fatal("without a second key there is nothing to do:", err)
+	}
+	f.hub.keys = full
+	forged, _ := f.st.AddModel(store.Group{FeatureVersion: 1, DetectorVersion: "9", ChainClass: spec.ClassAll}, "h", "",
+		func(int64) (store.Signed, error) {
+			other, _ := keys.Generate(keys.EdDSA)
+			return store.Signed{Payload: []byte("{}"), JWS: other.JWS(keys.JWSType, []byte("{}"))}, nil
+		}, t0)
+	if err := f.hub.SignMissing(); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := f.st.Model(v)
+	payload, err := keys.JWSVerify(full.For(keys.MLDSA87).Public(), m.JWSMLDSA)
+	var gm spec.GlobalModel
+	if err != nil || json.Unmarshal(payload, &gm) != nil || gm.Version != v {
+		t.Fatalf("signed afterwards: %v %s", err, payload)
+	}
+	if m, _ := f.st.Model(forged); m.JWSMLDSA != "" {
+		t.Fatal("a model with a foreign signature must not be signed")
+	}
+	before := m.JWSMLDSA
+	_ = f.hub.SignMissing()
+	if m, _ = f.st.Model(v); m.JWSMLDSA != before {
+		t.Fatal("a second start signs nothing again")
 	}
 }

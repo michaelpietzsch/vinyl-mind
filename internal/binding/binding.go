@@ -3,7 +3,6 @@
 package binding
 
 import (
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,21 +45,13 @@ type Payload struct {
 	Aud string `json:"aud,omitempty"`
 }
 
-type header struct {
-	Alg string `json:"alg"`
-	Typ string `json:"typ"`
-	Kid string `json:"kid"`
-}
-
 // Sign creates a binding, as an account service does.
-func Sign(priv ed25519.PrivateKey, p Payload) (string, error) {
-	h, _ := json.Marshal(header{Alg: "EdDSA", Typ: Type, Kid: keys.Fingerprint(priv.Public().(ed25519.PublicKey))})
+func Sign(priv *keys.Private, p Payload) (string, error) {
 	b, err := json.Marshal(p)
 	if err != nil {
 		return "", err
 	}
-	input := keys.Encode(h) + "." + keys.Encode(b)
-	return input + "." + keys.Encode(ed25519.Sign(priv, []byte(input))), nil
+	return priv.JWS(Type, b), nil
 }
 
 // Audience is what a hub expects a binding to say about the hub it is for.
@@ -69,12 +60,16 @@ type Audience struct {
 	Required bool   // a binding must name the hub (once every account service does)
 }
 
+// MaxLength is the longest binding looked at. One signed with ML-DSA-87 is about 6,600 characters long, and
+// stations accept up to this many from an account service.
+const MaxLength = 8192
+
 // Verify checks a binding against the accepted keys (by fingerprint), the hub's audience and the clock. It checks
 // form, header, key and signature before it looks at the content, and refuses anything it does not expect, so that
 // nothing in an unverified binding is ever used.
-func Verify(token string, accepted map[string]ed25519.PublicKey, audience Audience, now time.Time,
+func Verify(token string, accepted map[string]*keys.Public, audience Audience, now time.Time,
 	skew time.Duration) (*Payload, error) {
-	if len(token) > 2048 {
+	if len(token) > MaxLength {
 		return nil, invalid("too long")
 	}
 	parts := strings.Split(token, ".")
@@ -85,19 +80,22 @@ func Verify(token string, accepted map[string]ed25519.PublicKey, audience Audien
 	if err != nil {
 		return nil, invalid("header is not base64url")
 	}
-	var h header
-	if err := spec.StrictJSON(rawHeader, &h); err != nil || h.Alg != "EdDSA" || h.Typ != Type {
+	var h keys.Header
+	if err := spec.StrictJSON(rawHeader, &h); err != nil || h.Typ != Type {
 		return nil, invalid("unexpected header")
 	}
 	pub, ok := accepted[h.Kid]
 	if !ok {
 		return nil, invalid("signed with a key this server does not accept")
 	}
+	if h.Alg != pub.Alg() {
+		return nil, invalid("names another algorithm than the key's")
+	}
 	sig, err := keys.Decode(parts[2])
-	if err != nil || len(sig) != ed25519.SignatureSize {
+	if err != nil || len(sig) != keys.SignatureSize(pub.Alg()) {
 		return nil, invalid("signature is not base64url")
 	}
-	if !ed25519.Verify(pub, []byte(parts[0]+"."+parts[1]), sig) {
+	if !pub.Verify([]byte(parts[0]+"."+parts[1]), sig) {
 		return nil, invalid("signature does not verify")
 	}
 	raw, err := keys.Decode(parts[1])

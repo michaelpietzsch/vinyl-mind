@@ -4,7 +4,6 @@ package api
 
 import (
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,8 +32,7 @@ import (
 type Server struct {
 	cfg        config.Config
 	store      *store.Store
-	key        ed25519.PrivateKey
-	fp         string
+	keys       *keys.Server
 	hub        *hub.Hub
 	version    string
 	now        func() time.Time
@@ -59,7 +57,7 @@ type refused struct {
 const maxRefused = 10_000
 
 // New returns the server. now may be nil (the wall clock); tests pass their own.
-func New(cfg config.Config, st *store.Store, key ed25519.PrivateKey, h *hub.Hub, version string,
+func New(cfg config.Config, st *store.Store, ks *keys.Server, h *hub.Hub, version string,
 	now func() time.Time, log *slog.Logger) *Server {
 	if now == nil {
 		now = time.Now
@@ -68,8 +66,7 @@ func New(cfg config.Config, st *store.Store, key ed25519.PrivateKey, h *hub.Hub,
 		log = slog.Default()
 	}
 	return &Server{
-		cfg: cfg, store: st, key: key, fp: keys.Fingerprint(key.Public().(ed25519.PublicKey)), hub: h,
-		version: version, now: now, log: log,
+		cfg: cfg, store: st, keys: ks, hub: h, version: version, now: now, log: log,
 		perStation: ratelimit.New(cfg.StationRequestsPerMin, time.Minute),
 		perAddress: ratelimit.New(cfg.AddressRequestsPerMin, time.Minute),
 		joins:      ratelimit.New(cfg.JoinsPerHour, time.Hour),
@@ -78,8 +75,11 @@ func New(cfg config.Config, st *store.Store, key ed25519.PrivateKey, h *hub.Hub,
 	}
 }
 
-// Fingerprint is the fingerprint of the server's signing key.
-func (s *Server) Fingerprint() string { return s.fp }
+// Fingerprint is the fingerprint of the server's Ed25519 key.
+func (s *Server) Fingerprint() string { return s.keys.Fingerprint() }
+
+// fp is the fingerprint of the server's key that goes with a station key of this algorithm.
+func (s *Server) fp(alg string) string { return s.keys.For(alg).Fingerprint() }
 
 // Handler returns the routes with access log and the per-address limit around them.
 func (s *Server) Handler() http.Handler {
@@ -89,6 +89,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/join", s.join)
 	mux.Handle("GET /v1/me", s.signed(s.me, true))
 	mux.Handle("DELETE /v1/me", s.signed(s.leave, true))
+	mux.Handle("PUT /v1/me/key", s.signed(s.moveKey, true))
 	mux.Handle("PUT /v1/profiles/{profile}", s.signed(s.putContribution, false))
 	mux.Handle("DELETE /v1/profiles/{profile}", s.signed(s.deleteContribution, false))
 	mux.Handle("PUT /v1/profiles/{profile}/checks/{version}", s.signed(s.putReport, false))
@@ -354,7 +355,7 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 type stationHandler func(w http.ResponseWriter, r *http.Request, st *store.Station, body []byte)
 
 // signed checks the request signature (spec/signing.md) before the handler runs. Pending stations, and clients
-// the server no longer accepts, may only ask for their status and leave.
+// the server no longer accepts, may only ask for their status, move to a new key and leave.
 func (s *Server) signed(h stationHandler, allowPending bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, ok := readBody(w, r)
@@ -376,7 +377,11 @@ func (s *Server) signed(h stationHandler, allowPending bool) http.Handler {
 			writeError(w, http.StatusUnauthorized, "unknown_key", "this key has not joined")
 			return
 		}
-		if err := sig.Verify(st.PublicKey, s.fp, r.Method, r.RequestURI, body); err != nil {
+		if st.Alg == keys.EdDSA && !s.cfg.Signatures.AcceptsEd25519(false) {
+			ed25519Retired(w)
+			return
+		}
+		if err := sig.Verify(st.Alg, st.PublicKey, s.fp(st.Alg), r.Method, r.RequestURI, body); err != nil {
 			s.log.Warn("signature refused", "station", st.KeyFP, "address", info(r).addr, "err", err)
 			authError(w, err)
 			return
@@ -408,7 +413,7 @@ func (s *Server) signed(h stationHandler, allowPending bool) http.Handler {
 			writeError(w, http.StatusForbidden, "pending", "this station waits for approval by the operator")
 			return
 		}
-		// Status and leaving stay open to a client the server no longer accepts, so it can tell its user to update
+		// Status, the key and leaving stay open to a client the server no longer accepts, so it can tell its user to update
 		if !allowPending && !s.clientAccepted(w, r) {
 			return
 		}
@@ -436,6 +441,12 @@ func (s *Server) clientAccepted(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	return true
+}
+
+// ed25519Retired answers whoever still signs with Ed25519 when the operator no longer accepts it.
+func ed25519Retired(w http.ResponseWriter) {
+	writeError(w, http.StatusForbidden, "signature_retired",
+		"this server no longer accepts Ed25519 keys; please update the software and connect again")
 }
 
 func authError(w http.ResponseWriter, err error) {
@@ -472,9 +483,23 @@ func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) serverInfo(w http.ResponseWriter, _ *http.Request) {
+	// public_key and fingerprint are what stations of protocol version 1 read. keys lists what the server signs
+	// with, and which station keys it accepts: a station takes the strongest it knows
+	ed := s.keys.For(keys.EdDSA)
+	offered := []map[string]any{}
+	for _, k := range s.keys.All() {
+		if k.Alg() == keys.EdDSA && !s.cfg.Signatures.AcceptsEd25519(false) {
+			continue
+		}
+		e := map[string]any{"alg": k.Alg(), "public_key": k.Public().Encoded(), "fingerprint": k.Fingerprint()}
+		if k != ed {
+			e["succession"] = s.keys.Succession()
+		}
+		offered = append(offered, e)
+	}
 	answer := map[string]any{
 		"name": "vinyl-mind", "version": s.version,
-		"public_key": keys.Encode(s.key.Public().(ed25519.PublicKey)), "fingerprint": s.fp,
+		"public_key": ed.Public().Encoded(), "fingerprint": ed.Fingerprint(), "keys": offered,
 		"join": s.cfg.JoinMode, "feature_versions": s.cfg.FeatureVersions,
 		// Empty lists: every client and detector version is accepted
 		"clients": orEmpty(s.cfg.Clients.Allowed), "detector_versions": orEmpty(s.cfg.Clients.DetectorVersions),

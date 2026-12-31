@@ -5,7 +5,6 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -43,10 +42,12 @@ const usage = `vinyl-mind – hub for vinyl-check stations that learn together
 Usage: vinyl-mind [-config file] <command> [arguments]
 
 Server
-  serve                       run the server (also creates the data directory and the server key)
+  serve                       run the server (also creates the data directory and the server keys)
   healthcheck                 exit 0 if the local server answers (for container health checks)
-  init                        create the data directory and the server key, print the fingerprint
-  fingerprint                 print the fingerprint of the server key, to publish for stations
+  init [-replace-lost-key]    create the data directory and the server keys, print the fingerprints;
+                              -replace-lost-key: a new ML-DSA-87 key although the database knows another one
+  fingerprint                 print the fingerprints of the server keys, to publish for stations: the Ed25519 key's
+                              first, then the ML-DSA-87 key's after its name
 
 Stations
   invite [-uses n] [-days d] [-bound] [-json]
@@ -80,7 +81,7 @@ Models
                               commands
   status [-prom]              counts of stations, contributions, models, refusals; -prom in the text format of a
                               Prometheus textfile collector
-  backup [-keep n] <dir>      write a consistent copy of the database and the server key into dir; -keep: then
+  backup [-keep n] <dir>      write a consistent copy of the database and the server keys into dir; -keep: then
                               remove all but the newest n copies there
   prune                       forget expired nonces and old access log entries
   version [-json]             print the version; -json also the schema this version writes and the database's
@@ -134,12 +135,12 @@ func fail(err error) {
 type app struct {
 	cfg   config.Config
 	store *store.Store
-	key   ed25519.PrivateKey
+	keys  *keys.Server
 	hub   *hub.Hub
 	log   *slog.Logger
 }
 
-// open prepares the data directory, the server key and the database. Every command but backup brings the
+// open prepares the data directory, the server keys and the database. Every command but backup brings the
 // database to this version's schema; a backup copies it as it is, so that a copy made with a newer server does
 // not take the way back to the older one.
 func open(cfg config.Config, migrate bool) (*app, error) {
@@ -150,7 +151,7 @@ func open(cfg config.Config, migrate bool) (*app, error) {
 	if err := os.Chmod(cfg.DataDir, 0o700); err != nil {
 		return nil, err
 	}
-	key, err := keys.LoadOrCreate(cfg.ServerKeyPath())
+	ks, err := keys.LoadServer(cfg.ServerKeyPath(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +165,49 @@ func open(cfg config.Config, migrate bool) (*app, error) {
 		return nil, err
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	return &app{cfg: cfg, store: st, key: key, hub: hub.New(cfg, st, key, log), log: log}, nil
+	return &app{cfg: cfg, store: st, keys: ks, hub: hub.New(cfg, st, ks, log), log: log}, nil
+}
+
+// metaMLDSAKey is the fingerprint of the ML-DSA-87 key this database's stations and models belong to.
+const metaMLDSAKey = "server_key_ml_dsa_87"
+
+// completeKeys gives a key file from before ML-DSA-87 its second key and remembers in the database which one it is.
+// If the database already knows one and the file has none, an old copy of the file was put back: a new key would cut
+// off every station that uses the known one, so this is an error, unless the operator says that key is lost.
+func (a *app) completeKeys(replaceLost bool) error {
+	known, err := a.store.Meta(metaMLDSAKey)
+	if err != nil {
+		return err
+	}
+	if a.keys.For(keys.MLDSA87) == nil {
+		if known != "" && !replaceLost {
+			return fmt.Errorf("%s has no ML-DSA-87 key, but stations and models of this database belong to %s: put back "+
+				"a copy of the file made since then, or run \"init -replace-lost-key\" if there is none (every station "+
+				"then has to accept the new key)", a.cfg.ServerKeyPath(), known)
+		}
+		if a.keys, err = keys.LoadServer(a.cfg.ServerKeyPath(), true); err != nil {
+			return err
+		}
+		a.hub = hub.New(a.cfg, a.store, a.keys, a.log)
+		a.log.Info("server key for ML-DSA-87 created", "fingerprint", a.keys.For(keys.MLDSA87).Fingerprint(), "file",
+			a.cfg.ServerKeyPath())
+	}
+	fp := a.keys.For(keys.MLDSA87).Fingerprint()
+	if known == fp {
+		return nil
+	}
+	if known != "" && !replaceLost {
+		return fmt.Errorf("%s holds the ML-DSA-87 key %s, but stations and models of this database belong to %s: put "+
+			"back the right file, or run \"init -replace-lost-key\" if it is lost (every station then has to accept "+
+			"the new key)", a.cfg.ServerKeyPath(), fp, known)
+	}
+	if known != "" {
+		a.event(time.Now(), "server-key", fp, "replaces "+known+", which is lost")
+		if err := a.store.DropModelJWS(); err != nil {
+			return err
+		}
+	}
+	return a.store.SetMeta(metaMLDSAKey, fp)
 }
 
 func arg(args []string, i int, name string) (string, error) {
@@ -204,7 +247,19 @@ func run(cfg config.Config, cmd string, args []string) error {
 	case "serve":
 		return a.serve()
 	case "init", "fingerprint":
-		fmt.Println(keys.Fingerprint(a.key.Public().(ed25519.PublicKey)))
+		if cmd == "init" {
+			f := flag.NewFlagSet("init", flag.ExitOnError)
+			lost := f.Bool("replace-lost-key", false, "make a new ML-DSA-87 key although the database knows another one")
+			_ = f.Parse(args)
+			if err := a.completeKeys(*lost); err != nil {
+				return err
+			}
+		}
+		// The first line is what every version printed, for scripts that read it
+		fmt.Println(a.keys.Fingerprint())
+		if k := a.keys.For(keys.MLDSA87); k != nil {
+			fmt.Println(k.Alg(), k.Fingerprint())
+		}
 	case "invite":
 		f := flag.NewFlagSet("invite", flag.ExitOnError)
 		uses := f.Int("uses", 1, "how many stations may join with the code")
@@ -293,20 +348,21 @@ func run(cfg config.Config, cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
-		fps, err := a.store.RevokeAccount(account, now)
+		sts, err := a.store.RevokeAccount(account, now)
 		if err != nil {
 			return err
 		}
-		for _, fp := range fps {
-			a.event(now, "revoke", fp, "account "+account+" revoked")
+		for _, s := range sts {
+			a.event(now, "revoke", s.KeyFP, "account "+account+" revoked")
 			if *asJSON {
-				if err := jsonLine(map[string]any{"fingerprint": fp, "account": account}); err != nil {
+				if err := jsonLine(map[string]any{"fingerprint": s.JoinedFP, "key_fingerprint": s.KeyFP,
+					"account": account}); err != nil {
 					return err
 				}
 			}
 		}
 		if !*asJSON {
-			fmt.Printf("%d station(s) of account %s revoked\n", len(fps), account)
+			fmt.Printf("%d station(s) of account %s revoked\n", len(sts), account)
 		}
 	case "trust":
 		fp, err := arg(args, 0, "station fingerprint")
@@ -317,13 +373,14 @@ func run(cfg config.Config, cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
-		st, err := a.store.Station(fp)
+		st, err := a.store.StationByAnyKey(fp)
 		if err != nil {
 			return err
 		}
 		if st == nil {
 			return errors.New("not found")
 		}
+		fp = st.KeyFP
 		if v == "auto" {
 			t := math.Min(st.Trust, cfg.Aggregation.TrustAutoMax)
 			if err := a.store.SetOperatorTrust(st.ID, t, false); err != nil {
@@ -350,7 +407,10 @@ func run(cfg config.Config, cmd string, args []string) error {
 		}
 		if *asJSON {
 			for _, s := range sts {
-				if err := jsonLine(map[string]any{"fingerprint": s.KeyFP, "status": s.Status, "trust": s.Trust,
+				// fingerprint is the key the station joined with: an account service signed for that one and would take
+				// another for a stranger's. key_fingerprint is the key it uses now
+				if err := jsonLine(map[string]any{"fingerprint": s.JoinedFP, "key_fingerprint": s.KeyFP, "alg": s.Alg,
+					"status": s.Status, "trust": s.Trust,
 					"profiles": s.Profiles, "joined_at": s.JoinedAt.Unix(), "last_seen_at": unix(s.LastSeenAt),
 					"invitation_id": s.InvitationID, "account": nullable(s.Account),
 					"contributions": s.Contributions, "last_contribution_at": unix(s.LastContrib),
@@ -360,13 +420,13 @@ func run(cfg config.Config, cmd string, args []string) error {
 			}
 			return nil
 		}
-		fmt.Fprintln(out, "FINGERPRINT\tSTATUS\tTRUST\tPROFILES\tJOINED\tLAST SEEN\tFAR SINCE")
+		fmt.Fprintln(out, "FINGERPRINT\tKEY\tSTATUS\tTRUST\tPROFILES\tJOINED\tLAST SEEN\tFAR SINCE")
 		for _, s := range sts {
 			far := "-"
 			if s.FarAt != nil {
 				far = when(s.FarAt)
 			}
-			fmt.Fprintf(out, "%s\t%s\t%.2f\t%d\t%s\t%s\t%s\n", s.KeyFP, s.Status, s.Trust, s.Profiles,
+			fmt.Fprintf(out, "%s\t%s\t%s\t%.2f\t%d\t%s\t%s\t%s\n", s.KeyFP, s.Alg, s.Status, s.Trust, s.Profiles,
 				s.JoinedAt.UTC().Format(time.DateTime), when(s.LastSeenAt), far)
 		}
 	case "approve", "revoke":
@@ -380,6 +440,13 @@ func run(cfg config.Config, cmd string, args []string) error {
 		status := store.Active
 		if cmd == "revoke" {
 			status = store.Revoked
+		}
+		st, err := a.store.StationByAnyKey(fp)
+		if err != nil {
+			return err
+		}
+		if st != nil {
+			fp = st.KeyFP
 		}
 		if err := found(a.store.SetStatus(fp, status, now)); err != nil {
 			return err
@@ -580,6 +647,16 @@ func (a *app) status(w io.Writer, prom bool, now time.Time) error {
 				fmt.Sprintf(`status=%q,trust=%q`, status, class), float64(byClass[status+"|"+class]))
 		}
 	}
+	byKey := map[string]int{}
+	for _, st := range stations {
+		if st.Status != store.Revoked {
+			byKey[st.Alg]++
+		}
+	}
+	for _, alg := range []string{keys.EdDSA, keys.MLDSA87} {
+		add("vinyl_mind_station_keys", "Stations not revoked by the algorithm of their key (EdDSA: not moved to "+
+			"ML-DSA-87 yet).", fmt.Sprintf(`alg=%q`, alg), float64(byKey[alg]))
+	}
 	for _, table := range []string{"contributions", "nonces", "access_log", "events", "former_stations"} {
 		n, err := a.store.Count(table)
 		if err != nil {
@@ -676,8 +753,8 @@ func (a *app) status(w io.Writer, prom bool, now time.Time) error {
 	return nil
 }
 
-// backup writes the database and the server key side by side, readable only by the owner: together they are
-// everything needed to restore the server, and the key must never be readable by anyone else.
+// backup writes the database and the server keys side by side, readable only by the owner: together they are
+// everything needed to restore the server, and the keys must never be readable by anyone else.
 func (a *app) backup(dir string, now time.Time) (stamp string, err error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
@@ -756,7 +833,8 @@ func (a *app) revokeInvitationStations(id int64, asJSON bool, now time.Time) err
 		}
 		n++
 		if asJSON {
-			if err := jsonLine(map[string]any{"fingerprint": s.KeyFP, "invitation_id": id}); err != nil {
+			if err := jsonLine(map[string]any{"fingerprint": s.JoinedFP, "key_fingerprint": s.KeyFP,
+				"invitation_id": id}); err != nil {
 				return err
 			}
 		}
@@ -821,7 +899,13 @@ func found(ok bool, err error) error {
 
 // serve runs the HTTP server and, in the background, housekeeping and combining.
 func (a *app) serve() error {
-	srv := api.New(a.cfg, a.store, a.key, a.hub, version, nil, a.log)
+	if err := a.completeKeys(false); err != nil {
+		return err
+	}
+	if err := a.hub.SignMissing(); err != nil {
+		return err
+	}
+	srv := api.New(a.cfg, a.store, a.keys, a.hub, version, nil, a.log)
 	hs := &http.Server{
 		Addr: a.cfg.Listen, Handler: srv.Handler(),
 		// Tight limits: the requests are small, and slow clients should not hold connections
@@ -838,7 +922,7 @@ func (a *app) serve() error {
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServe() }()
 	a.log.Info("listening", "addr", a.cfg.Listen, "version", version, "database", a.store.Dialect(),
-		"server_key", srv.Fingerprint())
+		"server_key", srv.Fingerprint(), "server_key_ml_dsa_87", a.keys.For(keys.MLDSA87).Fingerprint())
 	// What the configuration admits, so that a check after a change needs no access to the file
 	bindingKeys := make([]string, 0, len(a.cfg.BindingKeys()))
 	for fp := range a.cfg.BindingKeys() {
@@ -847,7 +931,7 @@ func (a *app) serve() error {
 	slices.Sort(bindingKeys)
 	a.log.Info("admission", "join_mode", a.cfg.JoinMode, "clients", a.cfg.Clients.Allowed,
 		"detector_versions", a.cfg.Clients.DetectorVersions, "connect_url", a.cfg.Accounts.ConnectURL,
-		"binding_keys", bindingKeys)
+		"binding_keys", bindingKeys, "ed25519", a.cfg.Signatures.Ed25519)
 	p := a.cfg.Publication
 	a.log.Info("publication", "auto", p.Auto, "review_hours", p.ReviewHours, "min_reports", p.MinReports,
 		"min_report_stations", p.MinReportStations, "min_vote_age_days", p.MinVoteAgeDays,

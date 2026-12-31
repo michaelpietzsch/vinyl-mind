@@ -33,7 +33,8 @@ type Model struct {
 	Contributors string // JSON: the stations and accounts whose contributions went in (column contributors)
 	StateRev     int64  // grows with every status change: the sequence number of the signed status
 	Payload      string
-	JWS          string
+	JWS          string // signed with the server's Ed25519 key
+	JWSMLDSA     string // the same model signed with its ML-DSA-87 key; empty until the server has started with it
 	CreatedAt    time.Time
 	PublishedAt  *time.Time
 	WithdrawnAt  *time.Time
@@ -41,32 +42,39 @@ type Model struct {
 }
 
 const modelCols = `version, feature_version, detector_version, chain_class, status, inputs_hash, contributors,
-	payload, jws, created_at, published_at, withdrawn_at, reason, state_rev`
+	payload, jws, jws_ml_dsa, created_at, published_at, withdrawn_at, reason, state_rev`
 
 func scanModel(r scanner) (*Model, error) {
 	var m Model
 	var created int64
 	var pub, wd sql.NullInt64
-	var reason, contributors sql.NullString
+	var reason, contributors, mldsa sql.NullString
 	if err := r.Scan(&m.Version, &m.Group.FeatureVersion, &m.Group.DetectorVersion, &m.Group.ChainClass, &m.Status,
-		&m.ResultHash, &contributors, &m.Payload, &m.JWS, &created, &pub, &wd, &reason, &m.StateRev); err != nil {
+		&m.ResultHash, &contributors, &m.Payload, &m.JWS, &mldsa, &created, &pub, &wd, &reason, &m.StateRev); err != nil {
 		return nil, err
 	}
 	m.CreatedAt, m.PublishedAt, m.WithdrawnAt = time.UnixMilli(created), fromMS(pub), fromMS(wd)
-	m.Reason, m.Contributors = reason.String, contributors.String
+	m.Reason, m.Contributors, m.JWSMLDSA = reason.String, contributors.String, mldsa.String
 	return &m, nil
 }
 
-// AddModel stores a new candidate. build receives the version number, which is part of the signed payload, and
-// returns payload and JWS. An older candidate of the same group is superseded.
-func (s *Store) AddModel(g Group, resultHash, contributors string, build func(version int64) ([]byte, string, error),
+// Signed is a model as it is stored: the payload that goes with the server's Ed25519 key, and the signed form for
+// each of its keys (each names its own key in the payload, so the two are not the same bytes).
+type Signed struct {
+	Payload       []byte
+	JWS, JWSMLDSA string
+}
+
+// AddModel stores a new candidate. build receives the version number, which is part of the signed payload. An older
+// candidate of the same group is superseded.
+func (s *Store) AddModel(g Group, resultHash, contributors string, build func(version int64) (Signed, error),
 	now time.Time) (int64, error) {
 	var version int64
 	err := s.tx(func(tx *sql.Tx) error {
 		if err := tx.QueryRow("SELECT COALESCE(MAX(version), 0) + 1 FROM models").Scan(&version); err != nil {
 			return err
 		}
-		payload, jws, err := build(version)
+		m, err := build(version)
 		if err != nil {
 			return err
 		}
@@ -77,12 +85,25 @@ func (s *Store) AddModel(g Group, resultHash, contributors string, build func(ve
 			return err
 		}
 		_, err = tx.Exec(s.q(`INSERT INTO models (version, feature_version, detector_version, chain_class, status,
-			inputs_hash, contributors, payload, jws, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), version,
-			g.FeatureVersion, g.DetectorVersion, g.ChainClass, Candidate, resultHash, contributors, string(payload),
-			jws, ms(now))
+			inputs_hash, contributors, payload, jws, jws_ml_dsa, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), version, g.FeatureVersion, g.DetectorVersion, g.ChainClass,
+			Candidate, resultHash, contributors, string(m.Payload), m.JWS, nullString(m.JWSMLDSA), ms(now))
 		return err
 	})
 	return version, err
+}
+
+// DropModelJWS forgets the ML-DSA-87 signed form of every model, for a server whose key of that kind is lost.
+func (s *Store) DropModelJWS() error {
+	_, err := s.db.Exec("UPDATE models SET jws_ml_dsa = NULL")
+	return err
+}
+
+// SetModelJWS stores the ML-DSA-87 signed form of a model that was built before the server had that key.
+func (s *Store) SetModelJWS(version int64, jwsMLDSA string) error {
+	_, err := s.db.Exec(s.q("UPDATE models SET jws_ml_dsa = ? WHERE version = ? AND jws_ml_dsa IS NULL"), jwsMLDSA,
+		version)
+	return err
 }
 
 // Model returns one version, or nil.

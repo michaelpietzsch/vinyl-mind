@@ -2,8 +2,6 @@ package api
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,7 +17,7 @@ import (
 	"github.com/michaelpietzsch/vinyl-mind/spec"
 )
 
-func fuzzServer(f *testing.F) (*Server, *store.Store, ed25519.PrivateKey, time.Time) {
+func fuzzServer(f *testing.F) (*Server, *store.Store, *keys.Private, time.Time) {
 	cfg := config.Default()
 	cfg.AddressRequestsPerMin, cfg.StationRequestsPerMin, cfg.JoinsPerHour, cfg.JoinsPerDay = 1e9, 1e9, 1e9, 1e9
 	if err := cfg.Check(); err != nil {
@@ -30,15 +28,14 @@ func fuzzServer(f *testing.F) (*Server, *store.Store, ed25519.PrivateKey, time.T
 		f.Fatal(err)
 	}
 	f.Cleanup(func() { st.Close() })
-	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	key, _ := keys.Generate(keys.EdDSA)
 	now := time.Unix(1_790_000_000, 0)
-	srv := New(cfg, st, key, nil, "fuzz", func() time.Time { return now }, nil)
+	srv := New(cfg, st, serverKeys(key), nil, "fuzz", func() time.Time { return now }, nil)
 	// A joined station, so that signed requests reach the handlers behind the signature check
-	_, station, _ := ed25519.GenerateKey(rand.Reader)
+	station, _ := keys.Generate(keys.EdDSA)
 	code := "fuzz-invitation"
 	_, _ = st.AddInvitation(code, 1, nil, false, now)
-	_, _ = st.Join(keys.Fingerprint(station.Public().(ed25519.PublicKey)),
-		keys.Encode(station.Public().(ed25519.PublicKey)), &code, false, 0.25, nil, 0, now)
+	_, _ = st.Join(station.Fingerprint(), station.Alg(), station.Public().Encoded(), &code, false, 0.25, nil, 0, now)
 	return srv, st, station, now
 }
 

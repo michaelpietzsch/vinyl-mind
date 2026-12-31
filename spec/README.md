@@ -12,7 +12,8 @@ files.
 | [`v1/global-model.schema.json`](v1/global-model.schema.json) | the payload of a signed global model |
 | [`v1/check-report.schema.json`](v1/check-report.schema.json) | how a profile reports a global model on its own master recordings |
 | [`v1/examples/`](v1/examples) | valid documents, and in `invalid/` documents a server must reject |
-| [`signing.md`](signing.md) | station keys, signed requests, signed models |
+| [`signing.md`](signing.md) | station keys, signed requests, signed models, changing keys |
+| [`signing-vectors.json`](signing-vectors.json) | test vectors for the signatures |
 
 ## Versions
 

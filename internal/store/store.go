@@ -23,7 +23,7 @@ import (
 
 // SchemaVersion is the version of the tables: the first schema below plus the migrations. A database written by a
 // newer server is refused.
-const SchemaVersion = 4
+const SchemaVersion = 5
 
 // migrations[i] takes the schema from version i+1 to i+2. Only additions, so an older backup can always be opened.
 var migrations = [][]string{
@@ -63,6 +63,13 @@ var migrations = [][]string{
 			id {ID}, t BIGINT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, subject TEXT NOT NULL,
 			detail TEXT NOT NULL)`,
 		"CREATE INDEX IF NOT EXISTS events_t ON events (t)",
+	},
+	{ // 5: ML-DSA-87 next to Ed25519 (spec/signing.md): the algorithm of a station's key, the key it joined with if
+		// it has moved to another since, and every model signed with the server's second key as well
+		"ALTER TABLE stations ADD COLUMN alg TEXT NOT NULL DEFAULT 'EdDSA'",
+		"ALTER TABLE stations ADD COLUMN joined_fp TEXT",
+		"ALTER TABLE stations ADD COLUMN moved_at BIGINT",
+		"ALTER TABLE models ADD COLUMN jws_ml_dsa TEXT",
 	},
 }
 
@@ -299,6 +306,13 @@ func fromMS(v sql.NullInt64) *time.Time {
 	}
 	t := time.UnixMilli(v.Int64)
 	return &t
+}
+
+func nullString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 func boolInt(b bool) int {

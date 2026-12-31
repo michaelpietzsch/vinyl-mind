@@ -57,7 +57,7 @@ func eachDB(t *testing.T, fn func(t *testing.T, s *Store)) {
 
 func reset(t *testing.T, s *Store) {
 	for _, tbl := range []string{"access_log", "nonces", "check_reports", "models", "contribution_kinds",
-		"contributions", "stations", "invitations", "meta"} {
+		"contributions", "stations", "former_stations", "events", "invitations", "meta"} {
 		if _, err := s.db.Exec("DROP TABLE IF EXISTS " + tbl + " CASCADE"); err != nil {
 			t.Fatal(err)
 		}
@@ -86,35 +86,35 @@ func TestJoinAndInvitations(t *testing.T) {
 			t.Fatal(err)
 		}
 		code := "code-one"
-		st, err := s.Join("fp-a", "pk-a", &code, true, 0.25, nil, 0, t0)
+		st, err := s.Join("fp-a", "EdDSA", "pk-a", &code, true, 0.25, nil, 0, t0)
 		if err != nil || st.Status != Active || st.ApprovedAt == nil || st.Trust != 0.25 {
 			t.Fatalf("join with code: %+v %v", st, err)
 		}
-		again, err := s.Join("fp-a", "pk-a", &code, true, 0.25, nil, 0, t0)
+		again, err := s.Join("fp-a", "EdDSA", "pk-a", &code, true, 0.25, nil, 0, t0)
 		if err != nil || again.ID != st.ID {
 			t.Fatalf("joining again must return the same station: %+v %v", again, err)
 		}
-		if _, err := s.Join("fp-b", "pk-b", &code, true, 0.25, nil, 0, t0); !errors.Is(err, ErrInvitationInvalid) {
+		if _, err := s.Join("fp-b", "EdDSA", "pk-b", &code, true, 0.25, nil, 0, t0); !errors.Is(err, ErrInvitationInvalid) {
 			t.Fatalf("used-up code: %v", err)
 		}
 		other := "code-two"
 		if _, err := s.AddInvitation(other, 5, &exp, false, t0); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Join("fp-c", "pk-c", &other, true, 0.25, nil, 0, t0.Add(2*time.Hour)); !errors.Is(err, ErrInvitationInvalid) {
+		if _, err := s.Join("fp-c", "EdDSA", "pk-c", &other, true, 0.25, nil, 0, t0.Add(2*time.Hour)); !errors.Is(err, ErrInvitationInvalid) {
 			t.Fatalf("expired code: %v", err)
 		}
 		invs, _ := s.Invitations()
 		if _, err := s.RevokeInvitation(invs[0].ID); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Join("fp-c", "pk-c", &other, true, 0.25, nil, 0, t0); !errors.Is(err, ErrInvitationInvalid) {
+		if _, err := s.Join("fp-c", "EdDSA", "pk-c", &other, true, 0.25, nil, 0, t0); !errors.Is(err, ErrInvitationInvalid) {
 			t.Fatalf("revoked code: %v", err)
 		}
-		if _, err := s.Join("fp-d", "pk-d", nil, false, 0.25, nil, 0, t0); !errors.Is(err, ErrInvitationRequired) {
+		if _, err := s.Join("fp-d", "EdDSA", "pk-d", nil, false, 0.25, nil, 0, t0); !errors.Is(err, ErrInvitationRequired) {
 			t.Fatalf("no code where one is required: %v", err)
 		}
-		p, err := s.Join("fp-d", "pk-d", nil, true, 0.25, nil, 0, t0)
+		p, err := s.Join("fp-d", "EdDSA", "pk-d", nil, true, 0.25, nil, 0, t0)
 		if err != nil || p.Status != Pending || p.ApprovedAt != nil {
 			t.Fatalf("pending: %+v %v", p, err)
 		}
@@ -134,7 +134,7 @@ func TestContributionsReplaceAndCascade(t *testing.T) {
 	eachDB(t, func(t *testing.T, s *Store) {
 		code := "c"
 		_, _ = s.AddInvitation(code, 10, nil, false, t0)
-		a, _ := s.Join("fp-a", "pk-a", &code, true, 0.25, nil, 0, t0)
+		a, _ := s.Join("fp-a", "EdDSA", "pk-a", &code, true, 0.25, nil, 0, t0)
 		c := contribution(t)
 		changed, err := s.PutContribution(a.ID, "profile-aaaaaaaaaaaa", c, 2, t0)
 		if err != nil || !changed {
@@ -186,7 +186,7 @@ func TestContributionsReplaceAndCascade(t *testing.T) {
 		if all, _ = s.ActiveContributions(); len(all) != 0 {
 			t.Fatalf("revoked station still contributes: %+v", all)
 		}
-		b, _ := s.Join("fp-b", "pk-b", &code, true, 0.25, nil, 0, t0)
+		b, _ := s.Join("fp-b", "EdDSA", "pk-b", &code, true, 0.25, nil, 0, t0)
 		_, _ = s.PutContribution(b.ID, "profile-dddddddddddd", c, 2, t0)
 		if err := s.Leave(b, t0); err != nil {
 			t.Fatal(err)
@@ -229,9 +229,9 @@ func TestNonces(t *testing.T) {
 func TestModelsAndReports(t *testing.T) {
 	eachDB(t, func(t *testing.T, s *Store) {
 		g := Group{FeatureVersion: 1, DetectorVersion: "1", ChainClass: spec.ClassAll}
-		build := func(v int64) ([]byte, string, error) {
+		build := func(v int64) (Signed, error) {
 			b, _ := json.Marshal(map[string]int64{"version": v})
-			return b, "jws", nil
+			return Signed{Payload: b, JWS: "jws"}, nil
 		}
 		v1, err := s.AddModel(g, "h1", "", build, t0)
 		if err != nil || v1 != 1 {
@@ -258,7 +258,7 @@ func TestModelsAndReports(t *testing.T) {
 		}
 		code := "c"
 		_, _ = s.AddInvitation(code, 10, nil, false, t0)
-		a, _ := s.Join("fp-a", "pk-a", &code, true, 0.25, nil, 0, t0)
+		a, _ := s.Join("fp-a", "EdDSA", "pk-a", &code, true, 0.25, nil, 0, t0)
 		r := Report{StationID: a.ID, ProfileID: "p1", ModelVersion: v2, Adopted: true, Verdict: Worse,
 			Kinds:      map[string]spec.KindCheck{"click": {LocalErr: 0.1, GlobalErr: 0.2, MasterRecordings: 2}},
 			ReceivedAt: t0}
@@ -293,10 +293,10 @@ func TestBackupAndStationProfiles(t *testing.T) {
 	eachDB(t, func(t *testing.T, s *Store) {
 		code := "c"
 		_, _ = s.AddInvitation(code, 10, nil, false, t0)
-		a, _ := s.Join("fp-a", "pk-a", &code, true, 0.25, nil, 0, t0)
+		a, _ := s.Join("fp-a", "EdDSA", "pk-a", &code, true, 0.25, nil, 0, t0)
 		_, _ = s.PutContribution(a.ID, "profile-aaaaaaaaaaaa", contribution(t), 2, t0)
 		g := Group{FeatureVersion: 1, DetectorVersion: "1", ChainClass: spec.ClassAll}
-		v, _ := s.AddModel(g, "h", "", func(int64) ([]byte, string, error) { return []byte("{}"), "jws", nil }, t0)
+		v, _ := s.AddModel(g, "h", "", func(int64) (Signed, error) { return Signed{Payload: []byte("{}"), JWS: "jws"}, nil }, t0)
 		_ = s.PutReport(Report{StationID: a.ID, ProfileID: "report-only-profile1", ModelVersion: v,
 			Kinds: map[string]spec.KindCheck{}, Verdict: NotWorse, ReceivedAt: t0})
 		known, err := s.StationProfiles(a.ID)
@@ -378,11 +378,11 @@ func TestBoundInvitationsAndAccounts(t *testing.T) {
 	eachDB(t, func(t *testing.T, s *Store) {
 		_, _ = s.AddInvitation("bound-code", 1, nil, true, t0)
 		code := "bound-code"
-		if _, err := s.Join("fp-a", "pk", &code, false, 0.25, nil, 0, t0); !errors.Is(err, ErrBindingRequired) {
+		if _, err := s.Join("fp-a", "EdDSA", "pk", &code, false, 0.25, nil, 0, t0); !errors.Is(err, ErrBindingRequired) {
 			t.Fatalf("bound code without a check: %v", err)
 		}
 		refuse := func(int64, bool) (string, error) { return "", errors.New("refused") }
-		if _, err := s.Join("fp-a", "pk", &code, false, 0.25, refuse, 0, t0); err == nil {
+		if _, err := s.Join("fp-a", "EdDSA", "pk", &code, false, 0.25, refuse, 0, t0); err == nil {
 			t.Fatal("a refusing check must stop the join")
 		}
 		if invs, _ := s.Invitations(); invs[0].Uses != 0 || !invs[0].Bound {
@@ -390,14 +390,14 @@ func TestBoundInvitationsAndAccounts(t *testing.T) {
 		}
 		var seen bool
 		accept := func(id int64, bound bool) (string, error) { seen = bound; return "account-0123456789ab", nil }
-		st, err := s.Join("fp-a", "pk", &code, false, 0.25, accept, 0, t0)
+		st, err := s.Join("fp-a", "EdDSA", "pk", &code, false, 0.25, accept, 0, t0)
 		if err != nil || !seen || st.Account != "account-0123456789ab" || st.Status != Active {
 			t.Fatalf("bound join: %+v %v", st, err)
 		}
 		_, _ = s.AddInvitation("second", 5, nil, false, t0)
 		other := "second"
-		_, _ = s.Join("fp-b", "pk", &other, false, 0.25, accept, 0, t0)
-		_, _ = s.Join("fp-c", "pk", &other, false, 0.25, nil, 0, t0)
+		_, _ = s.Join("fp-b", "EdDSA", "pk", &other, false, 0.25, accept, 0, t0)
+		_, _ = s.Join("fp-c", "EdDSA", "pk", &other, false, 0.25, nil, 0, t0)
 		fps, err := s.RevokeAccount("account-0123456789ab", t0)
 		if err != nil || len(fps) != 2 {
 			t.Fatalf("revoke account: %v %v", fps, err)
@@ -412,7 +412,7 @@ func TestStationCounters(t *testing.T) {
 	eachDB(t, func(t *testing.T, s *Store) {
 		code := "c"
 		_, _ = s.AddInvitation(code, 10, nil, false, t0)
-		a, _ := s.Join("fp-a", "pk", &code, false, 0.25, nil, 0, t0)
+		a, _ := s.Join("fp-a", "EdDSA", "pk", &code, false, 0.25, nil, 0, t0)
 		c := contribution(t)
 		_, _ = s.PutContribution(a.ID, "profile-aaaaaaaaaaaa", c, 16, t0)
 		_, _ = s.PutContribution(a.ID, "profile-aaaaaaaaaaaa", c, 16, t0.Add(time.Minute)) // unchanged
@@ -483,7 +483,7 @@ func TestReturnsAreLimited(t *testing.T) {
 		// The first join is no return; MaxReturnsPerDay returns are fine, the next one is refused
 		for i := 0; i <= MaxReturnsPerDay+1; i++ {
 			at := t0.Add(time.Duration(i) * time.Minute)
-			st, err := s.Join("fp-x", "pk-x", &code, true, 0.25, nil, 0, at)
+			st, err := s.Join("fp-x", "EdDSA", "pk-x", &code, true, 0.25, nil, 0, at)
 			if i == MaxReturnsPerDay+1 {
 				if !errors.Is(err, ErrJoinLimit) {
 					t.Fatalf("return %d: %v", i, err)
@@ -497,7 +497,7 @@ func TestReturnsAreLimited(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := s.Join("fp-x", "pk-x", &code, true, 0.25, nil, 0, t0.Add(25*time.Hour)); err != nil {
+		if _, err := s.Join("fp-x", "EdDSA", "pk-x", &code, true, 0.25, nil, 0, t0.Add(25*time.Hour)); err != nil {
 			t.Fatalf("the next day: %v", err)
 		}
 	})
@@ -558,4 +558,56 @@ func TestMigrationPromotesOnlyOperatorTrust(t *testing.T) {
 			t.Errorf("%s: operator %v, want %v", fp, st != nil && st.TrustOperator, want)
 		}
 	}
+}
+
+// A station that moves to a new key stays the same station: trust, account, age and everything it sent hang on it,
+// not on the key. The key it left behind is finished.
+func TestMoveKey(t *testing.T) {
+	eachDB(t, func(t *testing.T, s *Store) {
+		code := "code-1"
+		_, _ = s.AddInvitation(code, 5, nil, false, t0)
+		a, _ := s.Join("fp-a", "EdDSA", "pk-a", &code, true, 0.25, nil, 0, t0)
+		b, _ := s.Join("fp-b", "EdDSA", "pk-b", &code, true, 0.25, nil, 0, t0)
+		if a.Alg != "EdDSA" || a.JoinedFP != "fp-a" {
+			t.Fatalf("a new station: %+v", a)
+		}
+		_ = s.SetOperatorTrust(a.ID, 1, true)
+		c := contribution(t)
+		if _, err := s.PutContribution(a.ID, "profile-1", c, 5, t0); err != nil {
+			t.Fatal(err)
+		}
+		a, _ = s.Station("fp-a")
+		if err := s.MoveKey(a, "fp-b", "ML-DSA-87", "pk-b", t0); !errors.Is(err, ErrKeyInUse) {
+			t.Fatalf("another station's key: %v", err)
+		}
+		if err := s.MoveKey(a, "fp-new", "ML-DSA-87", "pk-new", t0.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MoveKey(a, "fp-newer", "ML-DSA-87", "pk-newer", t0.Add(time.Hour)); !errors.Is(err, ErrKeyInUse) {
+			t.Fatalf("a move from a key that is gone: %v", err)
+		}
+		if old, _ := s.Station("fp-a"); old != nil {
+			t.Fatal("the old key must be unknown")
+		}
+		n, _ := s.Station("fp-new")
+		if n == nil || n.ID != a.ID || n.Alg != "ML-DSA-87" || n.PublicKey != "pk-new" || n.JoinedFP != "fp-a" ||
+			n.Trust != 1 || !n.TrustOperator || n.Profiles != 1 || !n.JoinedAt.Equal(a.JoinedAt) {
+			t.Fatalf("after the move: %+v", n)
+		}
+		for _, fp := range []string{"fp-a", "fp-new"} {
+			if st, err := s.StationByAnyKey(fp); err != nil || st == nil || st.ID != a.ID {
+				t.Fatalf("the operator finds it by %s: %+v %v", fp, st, err)
+			}
+		}
+		if _, err := s.Join("fp-a", "EdDSA", "pk-a", &code, true, 0.25, nil, 0, t0); !errors.Is(err, ErrKeyInUse) {
+			t.Fatalf("the key left behind joins again: %v", err)
+		}
+		if err := s.MoveKey(b, "fp-a", "ML-DSA-87", "pk-a", t0); !errors.Is(err, ErrKeyInUse) {
+			t.Fatalf("a move to a key left behind: %v", err)
+		}
+		_ = s.Leave(n, t0.Add(2*time.Hour))
+		if err := s.MoveKey(b, "fp-new", "ML-DSA-87", "pk-new", t0); !errors.Is(err, ErrKeyInUse) {
+			t.Fatalf("a move to the key of a station that left: %v", err)
+		}
+	})
 }

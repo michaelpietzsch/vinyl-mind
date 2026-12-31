@@ -57,7 +57,14 @@ detector_versions = []            # e.g. ["1"]
 # An account service that hands out invitations to stations that sign in (docs/connect.md). The hub makes no
 # connection to it; it names the address to stations and checks the bindings the service signs.
 connect_url = ""                  # e.g. "https://accounts.example.org/connect/"; empty: stations join with a code
-binding_keys = []                 # public keys of the account service, base64url (32 bytes)
+binding_keys = []                 # public keys of the account service, base64url (Ed25519 or ML-DSA-87)
 audience = ""                     # this hub's canonical URL, e.g. "https://hub.example.org": a binding that names a
                                   # hub (aud) is accepted only for this one
 audience_required = false         # true once every account service names the hub: bindings without aud are refused
+
+[signatures]
+# New stations sign with ML-DSA-87, which a quantum computer does not break; stations that joined earlier have an
+# Ed25519 key and move over by themselves when their software knows how (spec/signing.md).
+ed25519 = "on"                    # "on": also accept stations that only know Ed25519
+                                  # "existing": those that have joined, no new ones
+                                  # "off": none; stations that did not move have to connect again

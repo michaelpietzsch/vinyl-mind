@@ -2,8 +2,6 @@ package api
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -34,6 +32,7 @@ type env struct {
 	srv   *Server
 	http  *httptest.Server
 	now   time.Time
+	made  int // stations so far, to give every other one the older kind of key
 }
 
 func newEnv(t *testing.T, edit func(*config.Config)) *env {
@@ -52,11 +51,12 @@ func newEnv(t *testing.T, edit func(*config.Config)) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	key, _ := keys.Generate(keys.EdDSA)
 	e := &env{t: t, cfg: cfg, store: st, now: time.Unix(1_790_000_000, 0)}
 	clock := func() time.Time { return e.now }
-	e.hub = hub.New(cfg, st, key, nil)
-	e.srv = New(cfg, st, key, e.hub, "test", clock, nil)
+	ks := serverKeys(key)
+	e.hub = hub.New(cfg, st, ks, nil)
+	e.srv = New(cfg, st, ks, e.hub, "test", clock, nil)
 	e.http = httptest.NewServer(e.srv.Handler())
 	t.Cleanup(func() { e.http.Close(); st.Close() })
 	if _, err := st.AddInvitation("invitation-code", 1000, nil, false, e.now); err != nil {
@@ -65,9 +65,21 @@ func newEnv(t *testing.T, edit func(*config.Config)) *env {
 	return e
 }
 
+func serverKeys(ed *keys.Private) *keys.Server {
+	ml, _ := keys.Generate(keys.MLDSA87)
+	return keys.NewServer(ed, ml)
+}
+
+// station returns a station that has not joined. Its key is of one kind and the other in turn, so that every test
+// with more than one station covers both, next to each other as they are during the change.
 func (e *env) station() *client.Station {
+	e.made++
+	return e.stationWith([]string{keys.EdDSA, keys.MLDSA87}[e.made%2])
+}
+
+func (e *env) stationWith(alg string) *client.Station {
 	e.t.Helper()
-	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	key, _ := keys.Generate(alg)
 	// The client name matches the example contribution of the specification
 	s := &client.Station{Base: e.http.URL, Key: key, Now: func() time.Time { return e.now }, Client: "vinyl-check/1.1.0"}
 	if _, err := s.Connect(); err != nil {
@@ -87,7 +99,7 @@ func (e *env) active() *client.Station {
 	if err != nil || r.Status != http.StatusCreated {
 		e.t.Fatalf("join: %v %s", err, r.Body)
 	}
-	st, err := e.store.Station(keys.Fingerprint(s.Key.Public().(ed25519.PublicKey)))
+	st, err := e.store.Station(s.Key.Fingerprint())
 	if err != nil || st == nil {
 		e.t.Fatalf("station after join: %v", err)
 	}
@@ -183,13 +195,14 @@ func TestJoin(t *testing.T) {
 func TestJoinProvesPossessionOfTheKey(t *testing.T) {
 	e := newEnv(t, nil)
 	s := e.station()
-	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	otherKey, _ := keys.Generate(s.Key.Alg())
+	other := otherKey.Public()
 	// Signed with s's key, but registering someone else's public key
-	r := do(t, s, "POST", "/v1/join", map[string]string{"public_key": keys.Encode(other)}, 401)
+	r := do(t, s, "POST", "/v1/join", map[string]string{"alg": other.Alg(), "public_key": other.Encoded()}, 401)
 	if errorCode(r) != "bad_signature" {
 		t.Fatalf("foreign key: %s", r.Body)
 	}
-	r = do(t, s, "POST", "/v1/join", map[string]any{"public_key": keys.Encode(s.Key.Public().(ed25519.PublicKey)),
+	r = do(t, s, "POST", "/v1/join", map[string]any{"alg": s.Key.Alg(), "public_key": s.Key.Public().Encoded(),
 		"name": "my studio"}, 422)
 	if !strings.Contains(string(r.Body), "unknown field") {
 		t.Fatalf("unknown fields must be refused: %s", r.Body)
@@ -215,7 +228,7 @@ func TestSignedRequestsAreChecked(t *testing.T) {
 		return resp
 	}
 	body, _ := json.Marshal(example(t, "contribution.json"))
-	h := auth.Sign(s.Key, e.srv.Fingerprint(), "PUT", "/v1/profiles/"+profileA, body, e.now)
+	h := auth.Sign(s.Key, s.ServerKey.Fingerprint(), "PUT", "/v1/profiles/"+profileA, body, e.now)
 	h.Set(auth.HClient, "vinyl-check/1.1.0")
 	if resp := send(h, append(body[:len(body)-1:len(body)-1], ' ', '}')); resp.StatusCode != 401 {
 		t.Fatalf("changed body: %d", resp.StatusCode)
@@ -226,7 +239,7 @@ func TestSignedRequestsAreChecked(t *testing.T) {
 	if resp := send(h, body); resp.StatusCode != 401 {
 		t.Fatalf("replay: %d", resp.StatusCode)
 	}
-	old := auth.Sign(s.Key, e.srv.Fingerprint(), "PUT", "/v1/profiles/"+profileA, body, e.now.Add(-10*time.Minute))
+	old := auth.Sign(s.Key, s.ServerKey.Fingerprint(), "PUT", "/v1/profiles/"+profileA, body, e.now.Add(-10*time.Minute))
 	if resp := send(old, body); resp.StatusCode != 401 {
 		t.Fatalf("stale: %d", resp.StatusCode)
 	}
@@ -532,7 +545,7 @@ func TestBodiesNeedALength(t *testing.T) {
 	// A body of unknown length goes out chunked, without Content-Length
 	req, _ := http.NewRequest("PUT", e.http.URL+"/v1/profiles/"+profileA, io.NopCloser(bytes.NewReader(body)))
 	req.ContentLength = -1
-	req.Header = auth.Sign(s.Key, e.srv.Fingerprint(), "PUT", "/v1/profiles/"+profileA, body, e.now)
+	req.Header = auth.Sign(s.Key, s.ServerKey.Fingerprint(), "PUT", "/v1/profiles/"+profileA, body, e.now)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -614,10 +627,11 @@ func TestJoinsPerDay(t *testing.T) {
 }
 
 func TestBindingOnJoin(t *testing.T) {
-	accPub, accPriv, _ := ed25519.GenerateKey(rand.Reader)
+	accPriv, _ := keys.Generate(keys.EdDSA)
+	accPub := accPriv.Public()
 	e := newEnv(t, func(c *config.Config) {
 		c.Accounts = config.Accounts{ConnectURL: "https://accounts.example.org/connect/",
-			BindingKeys: []string{keys.Encode(accPub)}}
+			BindingKeys: []string{accPub.Encoded()}}
 	})
 	info, _ := e.station().Connect()
 	if info.ConnectURL != "https://accounts.example.org/connect/" {
@@ -665,7 +679,7 @@ func TestBindingOnJoin(t *testing.T) {
 		t.Fatalf("joining again: %d %s", r.Status, r.Body)
 	}
 	lone := e.station()
-	if r := do(t, lone, "POST", "/v1/join", map[string]any{"public_key": keys.Encode(lone.Key.Public().(ed25519.PublicKey)),
+	if r := do(t, lone, "POST", "/v1/join", map[string]any{"public_key": lone.Key.Public().Encoded(),
 		"binding": stolen}, 422); !strings.Contains(string(r.Body), "belongs to an invitation") {
 		t.Fatalf("binding without invitation: %s", r.Body)
 	}

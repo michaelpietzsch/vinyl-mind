@@ -94,19 +94,28 @@ func (s *Server) deleteContribution(w http.ResponseWriter, r *http.Request, st *
 
 // entry is what a station sees of a model. Besides the signed model it carries the hub's signed statement about
 // the model's status (state_jws), so that a status cannot be changed on the way without the server key.
-func (s *Server) entry(m *store.Model) map[string]any {
+// Both are signed with the server's key of the algorithm the station's own key has. A model without that signature
+// (hub.SignMissing refused it) does not exist for the station.
+func (s *Server) entry(m *store.Model, alg string) map[string]any {
 	if m == nil {
+		return nil
+	}
+	key, jws := s.keys.For(alg), m.JWS
+	if alg == keys.MLDSA87 {
+		jws = m.JWSMLDSA
+	}
+	if jws == "" && m.Status != store.Withdrawn {
 		return nil
 	}
 	// seq grows with every status change of the model, so that a station keeping a statement can tell the
 	// newer from the older whatever the clocks did
 	state, _ := json.Marshal(map[string]any{
-		"spec": "vinyl-mind/model-state", "server": s.fp, "version": m.Version, "status": m.Status,
+		"spec": "vinyl-mind/model-state", "server": key.Fingerprint(), "version": m.Version, "status": m.Status,
 		"published_at": unix(m.PublishedAt), "withdrawn_at": unix(m.WithdrawnAt), "seq": m.StateRev,
 		"at": s.now().Unix(),
 	})
 	e := map[string]any{
-		"state_jws": keys.JWSSignTyped(s.key, keys.StateType, state),
+		"state_jws": key.JWS(keys.StateType, state),
 		"version":   m.Version, "status": m.Status, "feature_version": m.Group.FeatureVersion,
 		"detector_version": m.Group.DetectorVersion, "chain_class": m.Group.ChainClass,
 		"created_at": m.CreatedAt.Unix(), "published_at": unix(m.PublishedAt), "withdrawn_at": unix(m.WithdrawnAt),
@@ -115,7 +124,7 @@ func (s *Server) entry(m *store.Model) map[string]any {
 		e["reason"] = m.Reason
 	}
 	if m.Status != store.Withdrawn {
-		e["jws"] = m.JWS
+		e["jws"] = jws
 	}
 	return e
 }
@@ -142,7 +151,7 @@ func (s *Server) pick(g store.Group, status string) (*store.Model, error) {
 
 // models answers what a station polls for: the newest published model and the current candidate to check. The
 // ETag changes with either, so polling usually costs a 304 and no payload.
-func (s *Server) models(w http.ResponseWriter, r *http.Request, _ *store.Station, _ []byte) {
+func (s *Server) models(w http.ResponseWriter, r *http.Request, st *store.Station, _ []byte) {
 	q := r.URL.Query()
 	fv, err := strconv.Atoi(q.Get("feature_version"))
 	det, class := q.Get("detector_version"), q.Get("chain_class")
@@ -179,10 +188,10 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request, _ *store.Station
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"published": s.entry(pub), "candidate": s.entry(cand)})
+	writeJSON(w, http.StatusOK, map[string]any{"published": s.entry(pub, st.Alg), "candidate": s.entry(cand, st.Alg)})
 }
 
-func (s *Server) model(w http.ResponseWriter, r *http.Request, _ *store.Station, _ []byte) {
+func (s *Server) model(w http.ResponseWriter, r *http.Request, st *store.Station, _ []byte) {
 	version, err := strconv.ParseInt(r.PathValue("version"), 10, 64)
 	if err != nil || version < 1 {
 		writeError(w, http.StatusBadRequest, "bad_version", "version must be a positive integer")
@@ -193,11 +202,13 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request, _ *store.Station,
 		s.internal(w, err)
 		return
 	}
-	if m == nil {
-		writeError(w, http.StatusNotFound, "not_found", "no such model")
-		return
+	if m != nil {
+		if e := s.entry(m, st.Alg); e != nil {
+			writeJSON(w, http.StatusOK, e)
+			return
+		}
 	}
-	writeJSON(w, http.StatusOK, s.entry(m))
+	writeError(w, http.StatusNotFound, "not_found", "no such model")
 }
 
 // ─── Check reports ─────────────────────────────────────────────────────────

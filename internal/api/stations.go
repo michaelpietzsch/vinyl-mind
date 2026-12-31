@@ -10,6 +10,7 @@ import (
 
 	"github.com/michaelpietzsch/vinyl-mind/internal/auth"
 	"github.com/michaelpietzsch/vinyl-mind/internal/binding"
+	"github.com/michaelpietzsch/vinyl-mind/internal/keys"
 	"github.com/michaelpietzsch/vinyl-mind/internal/store"
 	"github.com/michaelpietzsch/vinyl-mind/spec"
 )
@@ -17,6 +18,7 @@ import (
 var invitationRE = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)
 
 type joinRequest struct {
+	Alg        string  `json:"alg,omitempty"` // of the key; without it Ed25519, as in protocol version 1
 	PublicKey  string  `json:"public_key"`
 	Invitation *string `json:"invitation,omitempty"`
 	Binding    *string `json:"binding,omitempty"` // from an account service, docs/connect.md
@@ -43,6 +45,13 @@ func (s *Server) join(w http.ResponseWriter, r *http.Request) {
 		specError(w, err)
 		return
 	}
+	if req.Alg == "" {
+		req.Alg = keys.EdDSA
+	}
+	if s.keys.For(req.Alg) == nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid", "alg: this server does not know the algorithm")
+		return
+	}
 	if req.Invitation != nil && !invitationRE.MatchString(*req.Invitation) {
 		writeError(w, http.StatusForbidden, "invitation_invalid", "invitation code is not valid")
 		return
@@ -56,7 +65,7 @@ func (s *Server) join(w http.ResponseWriter, r *http.Request) {
 		authError(w, err)
 		return
 	}
-	if err := sig.Verify(req.PublicKey, s.fp, r.Method, r.RequestURI, body); err != nil {
+	if err := sig.Verify(req.Alg, req.PublicKey, s.fp(req.Alg), r.Method, r.RequestURI, body); err != nil {
 		authError(w, err)
 		return
 	}
@@ -74,6 +83,10 @@ func (s *Server) join(w http.ResponseWriter, r *http.Request) {
 	existing, err := s.store.Station(sig.KeyFP)
 	if err != nil {
 		s.internal(w, err)
+		return
+	}
+	if req.Alg == keys.EdDSA && !s.cfg.Signatures.AcceptsEd25519(existing == nil) {
+		ed25519Retired(w)
 		return
 	}
 	// Runs inside the join, before the invitation is used up: a refused binding leaves the code as it was
@@ -102,12 +115,15 @@ func (s *Server) join(w http.ResponseWriter, r *http.Request) {
 	}
 	// JoinsPerDay is a ceiling for the whole server, whatever hands out the invitations: a flood of new stations
 	// waits. It is counted inside the join, so that parallel joins cannot slip past it together.
-	st, err := s.store.Join(sig.KeyFP, req.PublicKey, req.Invitation, s.cfg.JoinMode == "approval",
+	st, err := s.store.Join(sig.KeyFP, req.Alg, req.PublicKey, req.Invitation, s.cfg.JoinMode == "approval",
 		s.cfg.Aggregation.TrustStart, check, s.cfg.JoinsPerDay, now)
 	switch {
 	case errors.Is(err, store.ErrJoinLimit):
 		w.Header().Set("Retry-After", "3600")
 		writeError(w, http.StatusTooManyRequests, "join_limit", "the server admits no more new stations today")
+		return
+	case errors.Is(err, store.ErrKeyInUse):
+		keyInUse(w)
 		return
 	case errors.Is(err, store.ErrBindingRequired):
 		writeError(w, http.StatusForbidden, "binding_required", "this invitation is valid only with a binding")
@@ -133,17 +149,18 @@ func (s *Server) join(w http.ResponseWriter, r *http.Request) {
 	if existing != nil {
 		status = http.StatusOK
 	} else {
-		detail := "status " + st.Status
+		detail := "status " + st.Status + ", " + st.Alg
 		if st.InvitationID != nil {
 			detail += fmt.Sprintf(", invitation %d", *st.InvitationID)
 		}
 		if st.Account != "" {
 			detail += ", account " + st.Account
 		}
-		s.log.Info("station joined", "station", st.KeyFP, "status", st.Status, "address", info(r).addr)
+		s.log.Info("station joined", "station", st.KeyFP, "alg", st.Alg, "status", st.Status, "address", info(r).addr)
 		s.event(now, "join", st.KeyFP, detail)
 	}
-	writeJSON(w, status, map[string]any{"station": st.KeyFP, "status": st.Status, "server": s.fp})
+	writeJSON(w, status, map[string]any{"station": st.KeyFP, "alg": st.Alg, "status": st.Status,
+		"server": s.fp(st.Alg)})
 }
 
 func (s *Server) event(now time.Time, action, subject, detail string) {
@@ -183,9 +200,64 @@ func (s *Server) me(w http.ResponseWriter, _ *http.Request, st *store.Station, _
 			"verdict": r.Verdict, "adopted": r.Adopted, "received_at": r.ReceivedAt.Unix()})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"station": st.KeyFP, "status": st.Status, "joined_at": st.JoinedAt.Unix(), "approved_at": unix(st.ApprovedAt),
-		"profiles": profiles, "reports": rs,
+		"station": st.KeyFP, "alg": st.Alg, "status": st.Status, "joined_at": st.JoinedAt.Unix(),
+		"approved_at": unix(st.ApprovedAt),
+		"profiles":    profiles, "reports": rs,
 	})
+}
+
+func keyInUse(w http.ResponseWriter) {
+	writeError(w, http.StatusConflict, "key_in_use", "this key belongs, or belonged, to a station")
+}
+
+type moveKeyRequest struct {
+	Alg       string `json:"alg"`
+	PublicKey string `json:"public_key"`
+	Proof     string `json:"proof"` // the new key's signature of auth.MoveKeyMessage
+}
+
+// moveKey gives a station an ML-DSA-87 key in place of its Ed25519 key. The request is signed with the old key, the
+// proof with the new one. The station stays the same one, with its trust and everything it sent. It is a one-way
+// street: a key that a quantum computer could break never replaces one that it could not.
+func (s *Server) moveKey(w http.ResponseWriter, r *http.Request, st *store.Station, body []byte) {
+	var req moveKeyRequest
+	if err := spec.StrictJSON(body, &req); err != nil {
+		specError(w, err)
+		return
+	}
+	if req.Alg != keys.MLDSA87 {
+		writeError(w, http.StatusUnprocessableEntity, "invalid", "alg: a new key must be "+keys.MLDSA87)
+		return
+	}
+	if st.Alg == keys.MLDSA87 {
+		writeError(w, http.StatusConflict, "key_current", "this station already has an "+keys.MLDSA87+" key")
+		return
+	}
+	pub, err := keys.ParsePublic(req.Alg, req.PublicKey)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_key", "public key is not a key of the algorithm "+req.Alg)
+		return
+	}
+	fp := pub.Fingerprint()
+	proof, err := keys.Decode(req.Proof)
+	if err != nil || !pub.Verify(auth.MoveKeyMessage(s.fp(req.Alg), st.KeyFP, fp), proof) {
+		writeError(w, http.StatusForbidden, "bad_proof", "the proof is not the new key's signature for this move")
+		return
+	}
+	now := s.now()
+	switch err := s.store.MoveKey(st, fp, req.Alg, req.PublicKey, now); {
+	case errors.Is(err, store.ErrKeyInUse):
+		keyInUse(w)
+		return
+	case err != nil:
+		s.internal(w, err)
+		return
+	}
+	s.log.Info("station moved to a new key", "station", st.KeyFP, "new_key", fp, "alg", req.Alg, "address",
+		info(r).addr)
+	s.event(now, "key", fp, "moved from "+st.KeyFP+" to "+req.Alg)
+	writeJSON(w, http.StatusOK, map[string]any{"station": fp, "alg": req.Alg, "status": st.Status,
+		"server": s.fp(req.Alg)})
 }
 
 // leave deletes the station and everything it sent. Global models already built stay: they are combinations and

@@ -21,6 +21,7 @@ var (
 	ErrInvitationRequired = errors.New("invitation required")
 	ErrBindingRequired    = errors.New("binding required")
 	ErrJoinLimit          = errors.New("join limit reached")
+	ErrKeyInUse           = errors.New("key in use")
 )
 
 // FormerDays is how long a station that left is remembered: a key or account that comes back within this time
@@ -40,6 +41,8 @@ type Station struct {
 	ID            int64
 	KeyFP         string
 	PublicKey     string
+	Alg           string // the algorithm of the key: keys.EdDSA or keys.MLDSA87
+	JoinedFP      string // the key it joined with; the same as KeyFP unless it has moved to another since
 	Status        string
 	Trust         float64
 	TrustOperator bool       // the trust was set by the operator; it never changes automatically
@@ -119,7 +122,7 @@ const stationCols = `s.id, s.key_fp, s.public_key, s.status, s.trust, s.trust_ga
 	s.last_contribution_at,
 	(SELECT COALESCE(SUM(k.n_real + k.n_false), 0) FROM contribution_kinds k
 	   JOIN contributions c ON c.id = k.contribution_id WHERE c.station_id = s.id),
-	(SELECT COUNT(*) FROM check_reports r WHERE r.station_id = s.id)`
+	(SELECT COUNT(*) FROM check_reports r WHERE r.station_id = s.id), s.alg, COALESCE(s.joined_fp, s.key_fp)`
 
 type scanner interface{ Scan(...any) error }
 
@@ -131,7 +134,7 @@ func scanStation(r scanner) (*Station, error) {
 	var lastContrib sql.NullInt64
 	if err := r.Scan(&st.ID, &st.KeyFP, &st.PublicKey, &st.Status, &st.Trust, &gained, &inv, &joined, &approved,
 		&seen, &st.TrustOperator, &penalized, &farAt, &st.Profiles, &account, &st.Contributions, &lastContrib,
-		&st.Examples, &st.Reports); err != nil {
+		&st.Examples, &st.Reports, &st.Alg, &st.JoinedFP); err != nil {
 		return nil, err
 	}
 	st.Account, st.LastContrib, st.TrustPenalty = account.String, fromMS(lastContrib), fromMS(penalized)
@@ -147,6 +150,20 @@ func scanStation(r scanner) (*Station, error) {
 // Station returns the station with this key fingerprint, or nil.
 func (s *Store) Station(fp string) (*Station, error) {
 	return s.station(s.db, fp)
+}
+
+// StationByAnyKey also finds a station by the key it joined with, for the operator: that is the fingerprint an
+// account service shows until it has heard of the new one.
+func (s *Store) StationByAnyKey(fp string) (*Station, error) {
+	st, err := s.station(s.db, fp)
+	if err != nil || st != nil {
+		return st, err
+	}
+	st, err = scanStation(s.db.QueryRow(s.q("SELECT "+stationCols+" FROM stations s WHERE s.joined_fp = ?"), fp))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return st, err
 }
 
 type querier interface {
@@ -187,7 +204,7 @@ func (s *Store) Stations() ([]Station, error) {
 // accepts it. maxPerDay (0: no limit) caps the stations that may join in 24 hours, counted inside the transaction
 // so that parallel joins cannot slip past it together. A key or account that left within FormerDays keeps the
 // trust it had, and the key its age, so that leaving and coming back resets nothing.
-func (s *Store) Join(fp, publicKey string, code *string, allowPending bool, trust float64, check InvitationCheck,
+func (s *Store) Join(fp, alg, publicKey string, code *string, allowPending bool, trust float64, check InvitationCheck,
 	maxPerDay int, now time.Time) (*Station, error) {
 	var out *Station
 	err := s.tx(func(tx *sql.Tx) error {
@@ -195,6 +212,14 @@ func (s *Store) Join(fp, publicKey string, code *string, allowPending bool, trus
 		if err != nil || existing != nil {
 			out = existing
 			return err
+		}
+		// A key that a station has left behind for a new one is finished, also if that station was revoked since
+		var left int
+		if err := tx.QueryRow(s.q("SELECT COUNT(*) FROM stations WHERE joined_fp = ?"), fp).Scan(&left); err != nil {
+			return err
+		}
+		if left > 0 {
+			return ErrKeyInUse
 		}
 		if maxPerDay > 0 {
 			n, err := s.joinsSince(tx, now.Add(-24*time.Hour))
@@ -275,9 +300,9 @@ func (s *Store) Join(fp, publicKey string, code *string, allowPending bool, trus
 				trust = math.Min(trust, lowest.Float64)
 			}
 		}
-		if _, err := tx.Exec(s.q(`INSERT INTO stations (key_fp, public_key, status, trust, invitation_id, joined_at,
-			approved_at, account, returns, returns_since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), fp, publicKey,
-			status, trust, invID, joined, approved, accountVal, returns, returnsSince); err != nil {
+		if _, err := tx.Exec(s.q(`INSERT INTO stations (key_fp, alg, public_key, status, trust, invitation_id,
+			joined_at, approved_at, account, returns, returns_since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), fp,
+			alg, publicKey, status, trust, invID, joined, approved, accountVal, returns, returnsSince); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(s.q("DELETE FROM former_stations WHERE key_fp = ?"), fp); err != nil {
@@ -287,6 +312,32 @@ func (s *Store) Join(fp, publicKey string, code *string, allowPending bool, trus
 		return err
 	})
 	return out, err
+}
+
+// MoveKey gives a station a new key in place of the one it has. The station stays the same one: its trust, account,
+// age, contributions and reports hang on its id, not on the key. The key it joined with is remembered, because an
+// account service knows the station by it. A key that belongs, or lately belonged, to a station is refused.
+func (s *Store) MoveKey(st *Station, fp, alg, publicKey string, now time.Time) error {
+	return s.tx(func(tx *sql.Tx) error {
+		var n int
+		if err := tx.QueryRow(s.q(`SELECT (SELECT COUNT(*) FROM stations WHERE key_fp = ? OR joined_fp = ?) +
+			(SELECT COUNT(*) FROM former_stations WHERE key_fp = ?)`), fp, fp, fp).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return ErrKeyInUse
+		}
+		r, err := tx.Exec(s.q(`UPDATE stations SET key_fp = ?, alg = ?, public_key = ?,
+			joined_fp = COALESCE(joined_fp, key_fp), moved_at = ? WHERE id = ? AND key_fp = ?`), fp, alg, publicKey,
+			ms(now), st.ID, st.KeyFP)
+		if err != nil {
+			return err
+		}
+		if n, err := r.RowsAffected(); err != nil || n == 0 {
+			return errors.Join(err, ErrKeyInUse) // moved by another request in the meantime
+		}
+		return nil
+	})
 }
 
 // joinsSince counts the stations that joined since t, including those that have left since.
@@ -302,31 +353,23 @@ func (s *Store) joinsSince(q querier, t time.Time) (int, error) {
 	return n + former, nil
 }
 
-// RevokeAccount revokes every station of an account and deletes what they sent, and returns their fingerprints.
-func (s *Store) RevokeAccount(account string, now time.Time) ([]string, error) {
-	rows, err := s.db.Query(s.q("SELECT key_fp FROM stations WHERE account = ? AND status <> ?"), account, Revoked)
+// RevokeAccount revokes every station of an account and deletes what they sent, and returns them.
+func (s *Store) RevokeAccount(account string, now time.Time) ([]Station, error) {
+	all, err := s.Stations()
 	if err != nil {
 		return nil, err
 	}
-	var fps []string
-	for rows.Next() {
-		var fp string
-		if err := rows.Scan(&fp); err != nil {
-			rows.Close()
+	var revoked []Station
+	for _, st := range all {
+		if st.Account != account || account == "" || st.Status == Revoked {
+			continue
+		}
+		if _, err := s.SetStatus(st.KeyFP, Revoked, now); err != nil {
 			return nil, err
 		}
-		fps = append(fps, fp)
+		revoked = append(revoked, st)
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for _, fp := range fps {
-		if _, err := s.SetStatus(fp, Revoked, now); err != nil {
-			return nil, err
-		}
-	}
-	return fps, nil
+	return revoked, nil
 }
 
 // JoinsSince counts the stations that joined since t, including those that have left since.

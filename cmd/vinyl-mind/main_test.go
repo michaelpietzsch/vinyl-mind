@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"encoding/pem"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/michaelpietzsch/vinyl-mind/internal/config"
+	"github.com/michaelpietzsch/vinyl-mind/internal/keys"
 	"github.com/michaelpietzsch/vinyl-mind/internal/store"
 )
 
@@ -27,7 +31,7 @@ func TestRevokeInvitationStations(t *testing.T) {
 	for _, j := range []struct{ fp, code string }{{"fp-a", "code-of-an-account"}, {"fp-b", "code-of-an-account"},
 		{"fp-c", "another-code"}} {
 		code := j.code
-		if _, err := a.store.Join(j.fp, "pk", &code, false, 0.25, nil, 0, now); err != nil {
+		if _, err := a.store.Join(j.fp, "EdDSA", "pk", &code, false, 0.25, nil, 0, now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -46,7 +50,7 @@ func TestRevokeInvitationStations(t *testing.T) {
 		}
 	}
 	code := "code-of-an-account"
-	if _, err := a.store.Join("fp-d", "pk", &code, false, 0.25, nil, 0, now); err == nil {
+	if _, err := a.store.Join("fp-d", "EdDSA", "pk", &code, false, 0.25, nil, 0, now); err == nil {
 		t.Error("the revoked code must not admit another station")
 	}
 	if err := a.revokeInvitationStations(999, true, now); err == nil {
@@ -140,5 +144,59 @@ func TestBackupCommand(t *testing.T) {
 		if entries, _ := os.ReadDir(dir); len(entries) != 2 {
 			t.Errorf("%s: %d files, want 2", order, len(entries))
 		}
+	}
+}
+
+// The first start after the update adds the second key to the key file, and only the first: a file without it, or
+// with another one, next to a database that knows its key is an old copy, and a new key would cut the stations off.
+func TestCompleteKeys(t *testing.T) {
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	cfg.DatabaseURL = "sqlite://" + filepath.Join(cfg.DataDir, "vm.sqlite")
+	reopen := func() *app {
+		t.Helper()
+		a, err := open(cfg, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { a.store.Close() })
+		return a
+	}
+	first := reopen().keys.Fingerprint()
+	path := cfg.ServerKeyPath()
+	whole, _ := os.ReadFile(path)
+	block, _ := pem.Decode(whole)
+	before := pem.EncodeToMemory(block) // the file as an older version made it
+	_ = os.WriteFile(path, before, 0o600)
+
+	a := reopen()
+	if a.keys.For(keys.MLDSA87) != nil {
+		t.Fatal("a command next to the server must not add a key")
+	}
+	if err := a.completeKeys(false); err != nil {
+		t.Fatal(err)
+	}
+	ml := a.keys.For(keys.MLDSA87).Fingerprint()
+	if a.keys.Fingerprint() != first || a.hub == nil {
+		t.Fatalf("the old key changed: %s, was %s", a.keys.Fingerprint(), first)
+	}
+	if a = reopen(); a.completeKeys(false) != nil || a.keys.For(keys.MLDSA87).Fingerprint() != ml {
+		t.Fatal("the next start must find the same key")
+	}
+	for name, content := range map[string][]byte{"without": before, "with another": whole} {
+		_ = os.WriteFile(path, content, 0o600)
+		if err := reopen().completeKeys(false); err == nil || !strings.Contains(err.Error(), ml) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if now, _ := os.ReadFile(path); !bytes.Equal(now, content) {
+			t.Errorf("%s: the file was changed", name)
+		}
+	}
+	_ = os.WriteFile(path, before, 0o600)
+	if a = reopen(); a.completeKeys(true) != nil || a.keys.For(keys.MLDSA87).Fingerprint() == ml {
+		t.Fatal("a lost key can be replaced on demand")
+	}
+	if err := reopen().completeKeys(false); err != nil {
+		t.Fatal("and is then the known one:", err)
 	}
 }

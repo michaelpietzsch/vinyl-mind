@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/michaelpietzsch/vinyl-mind/internal/keys"
 )
 
 func write(t *testing.T, content string) string {
@@ -147,5 +149,36 @@ func TestAccounts(t *testing.T) {
 		if _, err := Load(write(t, bad)); err == nil {
 			t.Errorf("must be refused: %q", bad)
 		}
+	}
+}
+
+// Somebody may paste the private key by mistake; the error goes to the log.
+func TestBindingKeyErrorHidesTheValue(t *testing.T) {
+	_, err := Load(write(t, "[accounts]\nbinding_keys = [\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\", \"ML-DSA-87:c2VjcmV0\"]\n"))
+	if err == nil || strings.Contains(err.Error(), "c2VjcmV0") || !strings.Contains(err.Error(), "entry 2 (18 characters)") {
+		t.Errorf("error: %v", err)
+	}
+}
+
+func TestSignatures(t *testing.T) {
+	ml, _ := keys.Generate(keys.MLDSA87)
+	for mode, want := range map[string][2]bool{"on": {true, true}, "existing": {true, false}, "off": {false, false}} {
+		c, err := Load(write(t, "[accounts]\nbinding_keys = [\""+ml.Public().Encoded()+"\"]\n[signatures]\ned25519 = \""+
+			mode+"\"\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Signatures.AcceptsEd25519(false) != want[0] || c.Signatures.AcceptsEd25519(true) != want[1] {
+			t.Errorf("%s: known %v, joining %v", mode, c.Signatures.AcceptsEd25519(false), c.Signatures.AcceptsEd25519(true))
+		}
+		if k := c.BindingKeys()[ml.Fingerprint()]; k == nil || k.Alg() != keys.MLDSA87 {
+			t.Errorf("binding key: %v", c.BindingKeys())
+		}
+	}
+	if d := Default(); d.Signatures.Ed25519 != "on" {
+		t.Error("an update alone must not lock a station out")
+	}
+	if _, err := Load(write(t, "[signatures]\ned25519 = \"no\"\n")); err == nil {
+		t.Error("a typo must be refused")
 	}
 }

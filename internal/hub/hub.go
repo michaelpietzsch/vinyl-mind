@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -25,8 +24,7 @@ import (
 type Hub struct {
 	cfg   config.Config
 	store *store.Store
-	key   ed25519.PrivateKey
-	fp    string
+	keys  *keys.Server
 	log   *slog.Logger
 
 	mu      sync.Mutex
@@ -43,12 +41,11 @@ type Hub struct {
 const stateReportEvery = 24 * time.Hour
 
 // New returns a hub.
-func New(cfg config.Config, st *store.Store, key ed25519.PrivateKey, log *slog.Logger) *Hub {
+func New(cfg config.Config, st *store.Store, ks *keys.Server, log *slog.Logger) *Hub {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Hub{cfg: cfg, store: st, key: key, fp: keys.Fingerprint(key.Public().(ed25519.PublicKey)), log: log,
-		seen: map[int64]bool{}, state: map[string]string{}, stateAt: map[string]time.Time{}}
+	return &Hub{cfg: cfg, store: st, keys: ks, log: log, seen: map[int64]bool{}, state: map[string]string{}, stateAt: map[string]time.Time{}}
 }
 
 // Outcome is what one combine run did for one group.
@@ -435,24 +432,15 @@ func (h *Hub) candidate(gr groupResult, now time.Time, dryRun bool) (int64, stri
 		return 0, "dry run", nil
 	}
 	a := h.cfg.Aggregation
-	build := func(version int64) ([]byte, string, error) {
-		gm := spec.GlobalModel{
+	build := func(version int64) (store.Signed, error) {
+		return h.sign(spec.GlobalModel{
 			Spec: "vinyl-mind/global-model", Version: version, FeatureVersion: gr.g.FeatureVersion,
-			DetectorVersion: gr.g.DetectorVersion, ChainClass: gr.g.ChainClass, CreatedAt: now.Unix(), Server: h.fp,
+			DetectorVersion: gr.g.DetectorVersion, ChainClass: gr.g.ChainClass, CreatedAt: now.Unix(),
 			Features: gr.v.Names(), Scaling: spec.Scaling{Center: gr.v.Center(), Scale: gr.v.Scale()},
 			Aggregation: spec.AggregationInfo{Method: a.Method, Trim: a.Trim, ManualWeight: a.ManualWeight,
 				MaxEstError: a.MaxEstError, MaxStationShare: a.MaxStationShare},
 			Kinds: model,
-		}
-		payload, err := json.Marshal(gm)
-		if err != nil {
-			return nil, "", err
-		}
-		// What leaves the server must pass the same checks a station applies
-		if _, err := spec.Validate(spec.DocGlobalModel, payload, &spec.GlobalModel{}); err != nil {
-			return nil, "", fmt.Errorf("built model does not meet the specification: %w", err)
-		}
-		return payload, keys.JWSSign(h.key, payload), nil
+		})
 	}
 	version, err := h.store.AddModel(gr.g, hash, contributorsOf(gr.kinds), build, now)
 	if err != nil {
@@ -463,6 +451,66 @@ func (h *Hub) candidate(gr groupResult, now time.Time, dryRun bool) (int64, stri
 	h.event(now, "server", "candidate", fmt.Sprint(version), fmt.Sprintf("feature %d, detector %s, class %s",
 		gr.g.FeatureVersion, gr.g.DetectorVersion, gr.g.ChainClass))
 	return version, "", nil
+}
+
+// sign signs a model with each of the server's keys. The payload names the key that signs it, so every station finds
+// the server it accepted, whichever key that is.
+func (h *Hub) sign(gm spec.GlobalModel) (store.Signed, error) {
+	var out store.Signed
+	for _, k := range h.keys.All() {
+		gm.Server = k.Fingerprint()
+		payload, err := json.Marshal(gm)
+		if err != nil {
+			return out, err
+		}
+		// What leaves the server must pass the same checks a station applies
+		if _, err := spec.Validate(spec.DocGlobalModel, payload, &spec.GlobalModel{}); err != nil {
+			return out, fmt.Errorf("built model does not meet the specification: %w", err)
+		}
+		if k.Alg() == keys.EdDSA {
+			out.Payload, out.JWS = payload, k.JWS(keys.JWSType, payload)
+		} else {
+			out.JWSMLDSA = k.JWS(keys.JWSType, payload)
+		}
+	}
+	return out, nil
+}
+
+// SignMissing gives the models in use that were built before the server had its ML-DSA-87 key a signature with it.
+// The stored Ed25519 signature is checked first and the model taken from there: a row somebody changed in the
+// database is reported and stays without the second signature, instead of being made valid by it.
+func (h *Hub) SignMissing() error {
+	if h.keys.For(keys.MLDSA87) == nil {
+		return nil
+	}
+	ms, err := h.store.Models(nil, "")
+	if err != nil {
+		return err
+	}
+	for _, m := range ms {
+		if m.JWSMLDSA != "" || m.Status == store.Withdrawn {
+			continue
+		}
+		payload, err := keys.JWSVerify(h.keys.For(keys.EdDSA).Public(), m.JWS)
+		if err != nil {
+			h.log.Error("model not signed with ML-DSA-87: its stored signature is not this server's", "version",
+				m.Version, "err", err)
+			continue
+		}
+		var gm spec.GlobalModel
+		if err := json.Unmarshal(payload, &gm); err != nil {
+			return fmt.Errorf("model %d: %w", m.Version, err)
+		}
+		signed, err := h.sign(gm)
+		if err != nil {
+			return fmt.Errorf("model %d: %w", m.Version, err)
+		}
+		if err := h.store.SetModelJWS(m.Version, signed.JWSMLDSA); err != nil {
+			return err
+		}
+		h.log.Info("model signed with ML-DSA-87 as well", "version", m.Version)
+	}
+	return nil
 }
 
 // within reports whether a stored model's coefficients differ from the new ones by at most tol everywhere.

@@ -4,7 +4,6 @@
 package config
 
 import (
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -91,12 +90,29 @@ func (c Clients) AcceptsDetector(version string) bool {
 // connection to it: it names the address to stations and checks the bindings the service signs.
 type Accounts struct {
 	ConnectURL  string   `toml:"connect_url"`  // where stations connect by signing in; empty: no account service
-	BindingKeys []string `toml:"binding_keys"` // public keys (base64url, 32 bytes) whose bindings are accepted
+	BindingKeys []string `toml:"binding_keys"` // public keys (base64url, Ed25519 or ML-DSA-87) whose bindings are accepted
 	// Audience is this hub's canonical URL (for example "https://hub.example.org"). A binding that names a hub
 	// (aud) is accepted only if it names this one; without an audience such bindings are refused. With
 	// AudienceRequired every binding must name the hub, once every account service does.
 	Audience         string `toml:"audience"`
 	AudienceRequired bool   `toml:"audience_required"`
+}
+
+// Signatures says what still counts of Ed25519, the algorithm of protocol version 1. ML-DSA-87 is always accepted.
+type Signatures struct {
+	Ed25519 string `toml:"ed25519"`
+}
+
+// The values of Signatures.Ed25519.
+const (
+	Ed25519On       = "on"       // stations join with it and use it
+	Ed25519Existing = "existing" // stations that have such a key use it, or move to ML-DSA-87; none joins with one
+	Ed25519Off      = "off"      // nothing signed with it is accepted: those stations have to connect again
+)
+
+// AcceptsEd25519 reports whether a station's Ed25519 signature counts, for a new station or a known one.
+func (s Signatures) AcceptsEd25519(joining bool) bool {
+	return s.Ed25519 == Ed25519On || s.Ed25519 == Ed25519Existing && !joining
 }
 
 // Config is the whole configuration.
@@ -120,9 +136,10 @@ type Config struct {
 	Publication Publication `toml:"publication"`
 	Clients     Clients     `toml:"clients"`
 	Accounts    Accounts    `toml:"accounts"`
+	Signatures  Signatures  `toml:"signatures"`
 
 	proxies     []netip.Prefix
-	bindingKeys map[string]ed25519.PublicKey
+	bindingKeys map[string]*keys.Public
 }
 
 // Default is the configuration without file and environment.
@@ -139,6 +156,7 @@ func Default() Config {
 		},
 		Publication: Publication{Auto: true, MinReports: 3, MinReportStations: 2, Tolerance: 0.01,
 			CombineIntervalS: 3600, MinVoteAgeDays: 7, ReviewHours: 48},
+		Signatures: Signatures{Ed25519: Ed25519On},
 	}
 }
 
@@ -243,14 +261,19 @@ func (c *Config) Check() error {
 	} else if c.Accounts.AudienceRequired {
 		bad("accounts.audience_required needs accounts.audience")
 	}
-	c.bindingKeys = map[string]ed25519.PublicKey{}
-	for _, k := range c.Accounts.BindingKeys {
-		pub, err := keys.ParsePublic(k)
+	if s := c.Signatures.Ed25519; s != Ed25519On && s != Ed25519Existing && s != Ed25519Off {
+		bad("signatures.ed25519 must be \"on\", \"existing\" or \"off\", not %q", s)
+	}
+	c.bindingKeys = map[string]*keys.Public{}
+	for i, k := range c.Accounts.BindingKeys {
+		pub, err := keys.ParseAnyPublic(k)
 		if err != nil {
-			bad("accounts.binding_keys: %q is not an Ed25519 public key in base64url", k)
+			// Not the value: a private key pasted here by mistake must not end up in the log
+			bad("accounts.binding_keys: entry %d (%d characters) is not an Ed25519 or ML-DSA-87 public key in base64url",
+				i+1, len(k))
 			continue
 		}
-		c.bindingKeys[keys.Fingerprint(pub)] = pub
+		c.bindingKeys[pub.Fingerprint()] = pub
 	}
 	if c.ClockSkewS < 30 {
 		bad("clock_skew_s must be at least 30")
@@ -272,7 +295,7 @@ func (c *Config) Check() error {
 }
 
 // BindingKeys are the accepted keys of account services, by fingerprint (filled by Check).
-func (c *Config) BindingKeys() map[string]ed25519.PublicKey { return c.bindingKeys }
+func (c *Config) BindingKeys() map[string]*keys.Public { return c.bindingKeys }
 
 // DBURL is the database URL, by default a SQLite file in the data directory.
 func (c *Config) DBURL() string {
@@ -282,7 +305,7 @@ func (c *Config) DBURL() string {
 	return "sqlite://" + filepath.Join(c.DataDir, "vinyl-mind.sqlite")
 }
 
-// ServerKeyPath is where the server's signing key lives.
+// ServerKeyPath is where the server's signing keys live.
 func (c *Config) ServerKeyPath() string { return filepath.Join(c.DataDir, "server-key.pem") }
 
 // ClockSkew is the accepted difference between a request's timestamp and the server clock.

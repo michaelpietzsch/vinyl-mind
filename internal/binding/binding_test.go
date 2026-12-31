@@ -1,8 +1,6 @@
 package binding
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -21,19 +19,29 @@ func valid() Payload {
 		Iat: now.Unix(), Exp: now.Add(72 * time.Hour).Unix()}
 }
 
-func setup(t *testing.T) (ed25519.PrivateKey, map[string]ed25519.PublicKey) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	return priv, map[string]ed25519.PublicKey{keys.Fingerprint(pub): pub}
+func setup(alg string) (*keys.Private, map[string]*keys.Public) {
+	priv, _ := keys.Generate(alg)
+	pub := priv.Public()
+	return priv, map[string]*keys.Public{pub.Fingerprint(): pub}
 }
 
 func TestVerify(t *testing.T) {
-	priv, accepted := setup(t)
+	for _, alg := range []string{keys.EdDSA, keys.MLDSA87} {
+		t.Run(alg, func(t *testing.T) { verify(t, alg) })
+	}
+}
+
+func verify(t *testing.T, alg string) {
+	priv, accepted := setup(alg)
 	tok, _ := Sign(priv, valid())
+	if len(tok) > MaxLength {
+		t.Fatalf("a binding has %d characters", len(tok))
+	}
 	p, err := Verify(tok, accepted, Audience{}, now, 5*time.Minute)
 	if err != nil || p.InvitationID != 7 || p.Account != "AAAAAAAAAAAAAAAAAAAAAA" {
 		t.Fatalf("valid binding: %+v %v", p, err)
 	}
-	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	otherPriv, _ := keys.Generate(alg)
 	foreign, _ := Sign(otherPriv, valid())
 	parts := strings.Split(tok, ".")
 	tampered := valid()
@@ -52,7 +60,9 @@ func TestVerify(t *testing.T) {
 		"no invitation":        signP(t, priv, func(p *Payload) { p.InvitationID = 0 }),
 		"station not a fp":     signP(t, priv, func(p *Payload) { p.Station = "station-1" }),
 		"account with symbols": signP(t, priv, func(p *Payload) { p.Account = "acc'; DROP TABLE stations;--" }),
-		"too long":             strings.Repeat("a", 3000),
+		"too long":             strings.Repeat("a", MaxLength+1),
+		"other algorithm":      relabel(tok, alg, map[string]string{keys.EdDSA: keys.MLDSA87, keys.MLDSA87: keys.EdDSA}[alg]),
+		"no algorithm":         relabel(tok, alg, "none"),
 		"garbage":              "%%%.@@@.***",
 	}
 	for name, tok := range cases {
@@ -88,7 +98,7 @@ func mustJSON(p Payload) []byte {
 	return b
 }
 
-func signP(t *testing.T, priv ed25519.PrivateKey, edit func(*Payload)) string {
+func signP(t *testing.T, priv *keys.Private, edit func(*Payload)) string {
 	p := valid()
 	edit(&p)
 	tok, err := Sign(priv, p)
@@ -99,17 +109,23 @@ func signP(t *testing.T, priv ed25519.PrivateKey, edit func(*Payload)) string {
 }
 
 // sign signs raw payload bytes, to test payloads Sign would never produce
-func sign(t *testing.T, priv ed25519.PrivateKey, payload []byte) string {
-	h, _ := json.Marshal(header{Alg: "EdDSA", Typ: Type, Kid: keys.Fingerprint(priv.Public().(ed25519.PublicKey))})
-	input := keys.Encode(h) + "." + keys.Encode(payload)
-	return input + "." + keys.Encode(ed25519.Sign(priv, []byte(input)))
+func sign(t *testing.T, priv *keys.Private, payload []byte) string {
+	return priv.JWS(Type, payload)
+}
+
+// relabel names another algorithm in the header of a token.
+func relabel(tok, from, to string) string {
+	parts := strings.Split(tok, ".")
+	h, _ := keys.Decode(parts[0])
+	return keys.Encode([]byte(strings.Replace(string(h), from, to, 1))) + "." + parts[1] + "." + parts[2]
 }
 
 // FuzzVerify feeds arbitrary tokens: Verify must never panic and never accept something that is not a binding
 // signed by the accepted key.
 func FuzzVerify(f *testing.F) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	accepted := map[string]ed25519.PublicKey{keys.Fingerprint(pub): pub}
+	priv, _ := keys.Generate(keys.EdDSA)
+	pub := priv.Public()
+	accepted := map[string]*keys.Public{pub.Fingerprint(): pub}
 	tok, _ := Sign(priv, valid())
 	f.Add(tok)
 	f.Add("a.b.c")

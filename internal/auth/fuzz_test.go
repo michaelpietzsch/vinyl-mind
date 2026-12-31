@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/michaelpietzsch/vinyl-mind/internal/keys"
 )
 
 // FuzzParse feeds arbitrary signature headers: Parse must never panic, and Verify on whatever it accepts must not
@@ -18,7 +20,7 @@ func FuzzParse(f *testing.F) {
 		h.Set(HSignature, sig)
 		s, err := Parse(h, time.Unix(1_790_000_000, 0), 300*time.Second)
 		if err == nil {
-			_ = s.Verify("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo", serverFP, "PUT", "/v1/x", []byte(body))
+			_ = s.Verify(keys.EdDSA, "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo", serverFP, "PUT", "/v1/x", []byte(body))
 		}
 	})
 }

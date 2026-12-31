@@ -3,7 +3,6 @@
 package auth
 
 import (
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -16,8 +15,13 @@ import (
 	"github.com/michaelpietzsch/vinyl-mind/internal/keys"
 )
 
+// The first line of the signed message, one per algorithm of the station key.
 const (
-	Prefix     = "vinyl-mind-request-v1"
+	PrefixV1 = "vinyl-mind-request-v1" // Ed25519
+	PrefixV2 = "vinyl-mind-request-v2" // ML-DSA-87
+)
+
+const (
 	HKey       = "Vinyl-Mind-Key"
 	HTimestamp = "Vinyl-Mind-Timestamp"
 	HNonce     = "Vinyl-Mind-Nonce"
@@ -47,16 +51,30 @@ func unauthorized(code, msg string) *Error {
 	return &Error{Status: http.StatusUnauthorized, Code: code, Message: msg}
 }
 
-// Message is what a station signs and the server verifies.
-func Message(serverFP, method, target string, body []byte, timestamp, nonce, keyFP string) []byte {
+// Message is what a station signs and the server verifies. alg is the algorithm of the station key, serverFP the
+// fingerprint of the server's key of the same algorithm.
+func Message(alg, serverFP, method, target string, body []byte, timestamp, nonce, keyFP string) []byte {
+	prefix := PrefixV1
+	if alg == keys.MLDSA87 {
+		prefix = PrefixV2
+	}
 	sum := sha256.Sum256(body)
-	return []byte(strings.Join([]string{Prefix, serverFP, strings.ToUpper(method), target, hex.EncodeToString(sum[:]),
+	return []byte(strings.Join([]string{prefix, serverFP, strings.ToUpper(method), target, hex.EncodeToString(sum[:]),
 		timestamp, nonce, keyFP}, "\n"))
 }
 
+// MoveKeyPrefix is the first line of what a new key signs.
+const MoveKeyPrefix = "vinyl-mind-key-v1"
+
+// MoveKeyMessage is what a station's new key signs to show that the station holds it and wants it at this server in
+// the place of the old one. serverFP is the fingerprint of the server's key that goes with the new one.
+func MoveKeyMessage(serverFP, oldFP, newFP string) []byte {
+	return []byte(strings.Join([]string{MoveKeyPrefix, serverFP, oldFP, newFP}, "\n"))
+}
+
 // Sign returns the headers for one request, as a station creates them.
-func Sign(priv ed25519.PrivateKey, serverFP, method, target string, body []byte, now time.Time) http.Header {
-	fp := keys.Fingerprint(priv.Public().(ed25519.PublicKey))
+func Sign(priv *keys.Private, serverFP, method, target string, body []byte, now time.Time) http.Header {
+	fp := priv.Fingerprint()
 	ts := strconv.FormatInt(now.Unix(), 10)
 	n := make([]byte, 16)
 	_, _ = rand.Read(n)
@@ -65,7 +83,7 @@ func Sign(priv ed25519.PrivateKey, serverFP, method, target string, body []byte,
 	h.Set(HKey, fp)
 	h.Set(HTimestamp, ts)
 	h.Set(HNonce, nonce)
-	h.Set(HSignature, keys.Encode(ed25519.Sign(priv, Message(serverFP, method, target, body, ts, nonce, fp))))
+	h.Set(HSignature, keys.Encode(priv.Sign(Message(priv.Alg(), serverFP, method, target, body, ts, nonce, fp))))
 	return h
 }
 
@@ -93,22 +111,23 @@ func Parse(h http.Header, now time.Time, skew time.Duration) (*Signed, error) {
 		return nil, unauthorized("stale", "timestamp too far off the server clock")
 	}
 	raw, err := keys.Decode(sig)
-	if err != nil || len(raw) != ed25519.SignatureSize {
-		return nil, unauthorized("malformed_signature", "signature is not a base64url Ed25519 signature")
+	if err != nil || (len(raw) != keys.SignatureSize(keys.EdDSA) && len(raw) != keys.SignatureSize(keys.MLDSA87)) {
+		return nil, unauthorized("malformed_signature", "signature is not a base64url Ed25519 or ML-DSA-87 signature")
 	}
 	return &Signed{KeyFP: fp, Timestamp: ts, Nonce: nonce, signature: raw, Time: t}, nil
 }
 
-// Verify checks the signature with the station's public key (base64url).
-func (s *Signed) Verify(publicKey, serverFP, method, target string, body []byte) error {
-	pub, err := keys.ParsePublic(publicKey)
+// Verify checks the signature with the station's public key (base64url) of the algorithm alg. The algorithm comes
+// from the station's registration, or from the join that registers it, never from the signature.
+func (s *Signed) Verify(alg, publicKey, serverFP, method, target string, body []byte) error {
+	pub, err := keys.ParsePublic(alg, publicKey)
 	if err != nil {
-		return &Error{Status: http.StatusBadRequest, Code: "bad_key", Message: "public key is not an Ed25519 key"}
+		return &Error{Status: http.StatusBadRequest, Code: "bad_key", Message: "public key is not a key of the algorithm " + alg}
 	}
-	if keys.Fingerprint(pub) != s.KeyFP {
+	if pub.Fingerprint() != s.KeyFP {
 		return unauthorized("bad_signature", "key header does not match the key")
 	}
-	if !ed25519.Verify(pub, Message(serverFP, method, target, body, s.Timestamp, s.Nonce, s.KeyFP), s.signature) {
+	if !pub.Verify(Message(alg, serverFP, method, target, body, s.Timestamp, s.Nonce, s.KeyFP), s.signature) {
 		return unauthorized("bad_signature", "signature does not verify")
 	}
 	return nil

@@ -2,7 +2,8 @@ package api
 
 import (
 	"bytes"
-	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -25,7 +26,7 @@ import (
 func TestReplayDoesNotUseStationQuota(t *testing.T) {
 	e := newEnv(t, func(c *config.Config) { c.StationRequestsPerMin = 3 })
 	s := e.active()
-	h := auth.Sign(s.Key, e.srv.Fingerprint(), "GET", "/v1/me", nil, e.now)
+	h := auth.Sign(s.Key, s.ServerKey.Fingerprint(), "GET", "/v1/me", nil, e.now)
 	send := func() int {
 		req, _ := http.NewRequest("GET", e.http.URL+"/v1/me", nil)
 		req.Header = h.Clone()
@@ -164,12 +165,13 @@ func TestSmallOrderKeyIsRefused(t *testing.T) {
 	identity := make([]byte, 32)
 	identity[0] = 1
 	pub := keys.Encode(identity)
+	sum := sha256.Sum256(identity)
 	code := "invitation-code"
 	body, _ := json.Marshal(map[string]any{"public_key": pub, "invitation": code})
 	req, _ := http.NewRequest("POST", e.http.URL+"/v1/join", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(auth.HClient, "vinyl-check/1.1.0")
-	req.Header.Set(auth.HKey, keys.Fingerprint(ed25519.PublicKey(identity)))
+	req.Header.Set(auth.HKey, "SHA256:"+base64.RawStdEncoding.EncodeToString(sum[:]))
 	req.Header.Set(auth.HTimestamp, fmt.Sprint(e.now.Unix()))
 	req.Header.Set(auth.HNonce, keys.Encode(make([]byte, 16)))
 	req.Header.Set(auth.HSignature, keys.Encode(append(identity, make([]byte, 32)...)))
@@ -192,7 +194,7 @@ func TestContentTypeAndEncodingAreChecked(t *testing.T) {
 	body, _ := json.Marshal(example(t, "contribution.json"))
 	send := func(ct, ce string) int {
 		req, _ := http.NewRequest("PUT", e.http.URL+"/v1/profiles/"+profileA, bytes.NewReader(body))
-		req.Header = auth.Sign(s.Key, e.srv.Fingerprint(), "PUT", "/v1/profiles/"+profileA, body, e.now)
+		req.Header = auth.Sign(s.Key, s.ServerKey.Fingerprint(), "PUT", "/v1/profiles/"+profileA, body, e.now)
 		req.Header.Set(auth.HClient, "vinyl-check/1.1.0")
 		if ct != "" {
 			req.Header.Set("Content-Type", ct)
@@ -280,20 +282,15 @@ func TestModelStateIsSigned(t *testing.T) {
 	if len(parts) != 3 {
 		t.Fatalf("state_jws: %q", token)
 	}
-	header, _ := keys.Decode(parts[0])
-	if !strings.Contains(string(header), keys.StateType) {
-		t.Fatalf("header: %s", header)
+	pub := e.srv.keys.For(stations[0].Key.Alg()).Public()
+	payloadRaw, err := keys.JWSOpen(pub, keys.StateType, token)
+	if err != nil {
+		t.Fatalf("the state is not signed with the server key: %v", err)
 	}
-	payloadRaw, _ := keys.Decode(parts[1])
 	var state map[string]any
 	if err := json.Unmarshal(payloadRaw, &state); err != nil || state["status"] != store.Candidate ||
-		state["server"] != e.srv.Fingerprint() {
+		state["server"] != pub.Fingerprint() {
 		t.Fatalf("state: %s", payloadRaw)
-	}
-	sig, _ := keys.Decode(parts[2])
-	pub := e.srv.key.Public().(ed25519.PublicKey)
-	if !ed25519.Verify(pub, []byte(parts[0]+"."+parts[1]), sig) {
-		t.Fatal("the state is not signed with the server key")
 	}
 }
 
