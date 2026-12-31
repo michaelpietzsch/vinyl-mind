@@ -52,7 +52,7 @@ are reported privately, see [SECURITY.md](../SECURITY.md).
 
 ## Building and shipping
 
-- Go with few dependencies, `go.sum` pinned, Go toolchain at least 1.27.3 (older versions have known
+- Go with few dependencies, `go.sum` pinned, Go toolchain at least 1.27.5 (older versions have known
   vulnerabilities in the standard library).
 - Fuzz tests feed arbitrary input to the parser of the specification, the signature headers, the binding, the
   whole HTTP interface and signed contributions on their way into the database: the server must never answer with

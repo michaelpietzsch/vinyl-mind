@@ -26,6 +26,8 @@ Signatures that a quantum computer does not break, schema 5. Stations of vinyl-c
 - Test vectors in [spec/signing-vectors.json](spec/signing-vectors.json).
 - An unusable entry of `binding_keys` is reported by its place and length, no longer with its value: somebody may have
   pasted a private key.
+- Built with Go 1.27.5, which closes two vulnerabilities in the HTTP code of the standard library (GO-2026-7051,
+  GO-2026-7052).
 
 ## 0.1.8 – 2026-10-27
 

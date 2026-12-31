@@ -81,7 +81,7 @@ is shown with the one you published.
 
 ## Development
 
-Go 1.27.3 or later.
+Go 1.27.5 or later.
 
 ```sh
 go test ./...                 # all tests; VINYL_MIND_TEST_POSTGRES=postgres://… runs the storage tests on PostgreSQL too
