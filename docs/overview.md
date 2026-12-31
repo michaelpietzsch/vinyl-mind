@@ -7,13 +7,13 @@ How the parts fit together. The details are in the other documents; this page is
 ```mermaid
 flowchart LR
     subgraph stations["Stations (vinyl-check)"]
-        S1["Station A<br/>profiles, local models,<br/>own Ed25519 key"]
+        S1["Station A<br/>profiles, local models,<br/>own signing key"]
         S2["Station B"]
     end
     subgraph host["Hub host"]
         P["Reverse proxy<br/>TLS, HSTS, /v1/* only"]
         H["Vinyl-Mind<br/>no outgoing connections"]
-        D[("Database<br/>+ server key")]
+        D[("Database<br/>+ server keys")]
     end
     O["Operator<br/>command line"]
 
@@ -25,7 +25,8 @@ flowchart LR
 ```
 
 - Stations always open the connection; the hub never reaches into a station's network.
-- Every request is signed by the station's key, every model by the server key (`spec/signing.md`). TLS at the
+- Every request is signed by the station's key, every model by the server key, with ML-DSA-87 or, for stations from
+  before, Ed25519 (`spec/signing.md`). TLS at the
   proxy protects the connection on top.
 - The hub needs no way to the internet. Everything that changes it (invitations, approving, revoking, publishing,
   withdrawing) is a command on the host, not an endpoint.
@@ -42,7 +43,7 @@ sequenceDiagram
     Op->>Hub: vinyl-mind invite
     Note over Op,St: the code reaches the station's user out of band
     St->>Hub: GET /v1/server
-    Hub-->>St: server key and fingerprint
+    Hub-->>St: server keys and fingerprints
     Note over St: user compares the fingerprint, station stores the key
     St->>Hub: POST /v1/join (public key, invitation)
     Hub-->>St: active

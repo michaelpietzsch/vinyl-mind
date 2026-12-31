@@ -19,8 +19,9 @@ starting point of its own training, and only if it does well on the station's ow
   no record titles, no names ([privacy](docs/privacy.md)).
 - **The station calls, never the hub.** Stations sit behind other people's routers and open every connection
   themselves.
-- **Every request and every model is signed.** Stations sign with their own Ed25519 key, the hub signs models with
-  its key; joining needs an invitation ([security](docs/security.md)).
+- **Every request and every model is signed.** Stations sign with their own key, the hub signs models with
+  its key, both with ML-DSA-87, which a quantum computer does not break (stations from before move over by
+  themselves); joining needs an invitation ([security](docs/security.md)).
 - **No station can steer the result but the operator's own.** The stations the operator vouches for are the
   reference: every other contribution is held within a band around them and all of them together add a fifth,
   whatever they claim; a model is published only when the operator's stations that tried it found it no worse
@@ -40,12 +41,12 @@ vinyl-check 1.1 and later, from the code in this repository (`GET /v1/server` na
 
 | | |
 |---|---|
-| Server key | `SHA256:p7xkFojVrEYTqJM6C12dyCh0SJAlxg+wN8VUSSa2auo` – compare it with what the station shows when it joins |
+| Server key | `SHA256:p7xkFojVrEYTqJM6C12dyCh0SJAlxg+wN8VUSSa2auo` – compare it with what the station shows when it joins. This is the Ed25519 key; it signs a statement that names the hub's ML-DSA-87 key ([how](spec/signing.md#from-one-server-key-to-the-next)) |
 | Joining | *Settings → Vinyl-Mind → Connect*: sign in with an account on [vinylcheck.net](https://vinylcheck.net) ([how it works](docs/connect.md)), or an invitation code from the author |
 | Accepted | vinyl-check 1.1.x with detector version 1; `GET /v1/server` lists what is accepted right now |
 | What happens | contributions are combined every hour; a model is published when the stations' own checks found it no worse, and withdrawn when they stop doing so ([aggregation](docs/aggregation.md)) |
 | What is kept | only what [privacy](docs/privacy.md) describes: models, counts, check results and the key fingerprints, no audio, no titles. Leaving deletes everything a station sent |
-| Care | database and server key are backed up daily, encrypted, and picked up by a second system; the server key does not change |
+| Care | database and server key are backed up daily, encrypted, and picked up by a second system; the server keys do not change |
 | Contact | [info@vinylcheck.net](mailto:info@vinylcheck.net) |
 
 Anyone can run their own hub instead ([operations](docs/operations.md)); a station can be pointed at any server.
@@ -106,7 +107,7 @@ changes per version are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Open points
 
-- Rotating the server key (today, a new key means every station accepts it by hand).
+- Rotating a server key within one algorithm (today, a new ML-DSA-87 key means every station accepts it by hand).
 - Feature version 2, relative to the turntable profile, together with vinyl-check.
 - The scaling of feature version 2 from the statistics of real stations (version 1 keeps its scaling).
 - Sharing feature vectors instead of weights (later stage, only with consent).

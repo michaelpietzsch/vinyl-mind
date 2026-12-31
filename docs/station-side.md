@@ -62,7 +62,7 @@ As described in vinyl-check's `docs/architecture.md`:
 | Contribute to Vinyl-Mind | off by default; sends the contributions of all profiles after retraining |
 | Use the global model | off by default; fetches models, checks them, uses them as the prior |
 | Server | the default server's URL, defined in one place in the code and overridable in the configuration file; *Reset to default* |
-| Server key | fingerprint of the server key, shown after the first connection, to compare with the one the operator publishes |
+| Server key | fingerprint of the server key, shown after the first connection, to compare with the one the operator publishes; with an ML-DSA-87 key, both fingerprints |
 | Join | with an optional invitation code |
 | Status | joined or waiting for approval, last contribution, model version in use, result of the last check |
 | What is sent | the exact JSON of the next contribution, before anything leaves the station |
@@ -74,13 +74,16 @@ With a hub that names a `connect_url`, the station connects by signing in, as `d
 the browser on the same computer, device flow otherwise). The steps below are what happens underneath, and the way
 for hubs without accounts.
 
-1. `GET /v1/server`: check that `public_key` matches `fingerprint`, show the fingerprint, store the key. A different
+1. `GET /v1/server`: take the key from `keys` whose algorithm the station can do, `ML-DSA-87` before `EdDSA`
+   (without `keys`: `public_key`), check that it matches its `fingerprint` and, for ML-DSA-87, that the succession
+   verifies with the Ed25519 key next to it; show the fingerprint, store the key and its algorithm. A different
    key later is refused unless the user accepts it explicitly. Compare `time` with the local clock and warn if they
    are more than a minute apart: signed requests are refused beyond 300 seconds.
-2. Create an Ed25519 key pair **per server** (Python: `cryptography`), keep the private key in the station's state
-   directory, readable only by the service user, never in the database export or a report.
-3. `POST /v1/join` with the public key and the code, signed with the new key (`spec/signing.md`). The answer is
-   `active` or `pending`; poll `GET /v1/me` while pending.
+2. Create a key pair of the same algorithm **per server** (Python: `cryptography`, ML-DSA from version 48), keep the
+   private key in the station's state directory, readable only by the service user, never in the database export or a
+   report.
+3. `POST /v1/join` with `alg` (only if the server lists `keys`), the public key and the code, signed with the new key
+   (`spec/signing.md`). The answer is `active` or `pending`; poll `GET /v1/me` while pending.
 
 Every request carries `Vinyl-Mind-Client: vinyl-check/<version>`, and a contribution's `client` says the same.
 If the server answers `403 client_not_accepted`, the station stops contributing and tells the user to update; the
@@ -98,6 +101,19 @@ Every later request is signed as `spec/signing.md` describes, with a new nonce e
 checks the encodings. Bodies are sent as bytes with `Content-Length` (in Python: `content=` or `data=` with
 `bytes`, never a generator or file stream), since chunked bodies are refused; the signature covers exactly those
 bytes anyway.
+
+## Moving from Ed25519 to ML-DSA-87
+
+A station that joined with Ed25519 looks at `keys` of `GET /v1/server` once after an update of its software and with
+every later refresh. If the server offers ML-DSA-87 and the station can do it, it moves without asking the user:
+verify the succession with the accepted key, try `GET /v1/server` with a signature header of the new size, then
+replace its own key as `spec/signing.md` describes. If the trial fails, it keeps the old key and tries again with the
+next refresh. Its trust, its
+profiles, an adopted model and the `ETag` of the last poll stay; the model it holds was verified when it arrived.
+Between storing the new key and the answer the station has two keys, and it must survive being switched off there.
+
+A station that cannot do ML-DSA goes on with Ed25519 as long as the server accepts it, and tells its user what is
+missing. On `403 signature_retired` it is no longer connected: the user updates and connects again.
 
 ## Contributing
 
@@ -120,9 +136,9 @@ bytes anyway.
 1. Poll `GET /v1/models?feature_version=1&detector_version=…&chain_class=…` a few times a day with `If-None-Match`;
    usually the answer is 304.
 2. For a new `published` or `candidate` entry: verify the JWS with the accepted server key **before** parsing the
-   payload (`alg` EdDSA, `typ` `vinyl-mind-model+json`, `kid` equal to the accepted fingerprint, payload `server`
-   equal to `kid`), then validate it
-   against `spec/v1/global-model.schema.json` and check that feature and detector version are the station's own.
+   payload (`alg` that of the accepted key, `typ` `vinyl-mind-model+json`, `kid` equal to the accepted fingerprint,
+   payload `server` equal to `kid`), then validate it against `spec/v1/global-model.schema.json` and check that
+   feature and detector version are the station's own.
 3. **Check it** on the profile's own recordings with a master: estimate the real clicks per recording once with the
    local model and once with the global one, as the cross-check does, and report both errors per kind with
    `PUT /v1/profiles/{id}/checks/{version}`.

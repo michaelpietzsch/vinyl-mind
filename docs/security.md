@@ -27,6 +27,8 @@ are reported privately, see [SECURITY.md](../SECURITY.md).
 | the account service is broken into | the hub has no endpoint for it; the damage is the few invitations in its pool, each revocable, and its signing key alone gives nothing without them |
 | a station tries to decide about a model alone | one vote per station on check reports, decisions need several stations and the anchors' word; contributors cannot vote for their own candidate; profiles that only report count against the profile limit |
 | a poisoned model gets published anyway | every station checks a model on its own recordings before it uses it, and reports; a model the anchors find worse is withdrawn, and a withdrawal does not bring an older model back by itself |
+| someone records everything today and has a quantum computer later | nothing secret travels in the signatures; a recorded signature is worthless after its 300 seconds. What such a computer breaks is Ed25519 itself: it could sign as a station, or as the server. New keys are therefore ML-DSA-87 (FIPS 204), stations from before replace theirs, and the operator ends Ed25519 with `[signatures] ed25519` (`spec/signing.md`). The secrecy of the connection is the reverse proxy's part: give it a hybrid key exchange (X25519MLKEM768) |
+| someone talks a station or the server back to the weaker algorithm | there is nothing to talk about: the algorithm is recorded with the key, no message names the one to verify with, and an ML-DSA-87 key is never replaced by an Ed25519 key |
 | a key that is no key | public keys of small order (for which one signature fits every message) are refused at the join |
 | a station is compromised | the operator revokes its key (`vinyl-mind revoke`); its contributions and reports are deleted at once |
 | the server is compromised | the attacker can sign models. Stations still adopt a model only if it does well on their own recordings. The key lives only in the data directory and its encrypted backup |
@@ -37,10 +39,10 @@ are reported privately, see [SECURITY.md](../SECURITY.md).
 | Risk | How Vinyl-Mind meets it |
 |---|---|
 | API1 Broken object level authorization | every object a station can touch is keyed by the station itself: contributions and reports are stored and looked up per station, and no endpoint returns another station's data. Models are shared by design and readable only by active stations |
-| API2 Broken authentication | one mechanism for every station request: Ed25519 signatures with timestamp and nonce over method, path, query, body hash and server key. Joining proves possession of the private key. No passwords, no bearer tokens for stations. The operator's overview needs a token of at least 32 characters, compared in constant time, and ten wrong tokens from an address block it for ten minutes |
+| API2 Broken authentication | one mechanism for every station request: signatures (ML-DSA-87, or Ed25519 for stations from before) with timestamp and nonce over method, path, query, body hash and server key. Joining proves possession of the private key. No passwords, no bearer tokens for stations. The operator's overview needs a token of at least 32 characters, compared in constant time, and ten wrong tokens from an address block it for ten minutes |
 | API3 Broken object property level authorization | strict JSON schemas with `additionalProperties: false`, duplicate keys and unknown fields refused; answers contain only what the station may see (no trust values, no other stations) |
 | API4 Unrestricted resource consumption | limits on body and header size, timeouts, rate limits per address, per station and for joins, at most `max_profiles_per_station` profiles, retention for nonces and the access log |
-| API5 Broken function level authorization | there are no administrative endpoints for stations; everything that changes the server is a command on the server. Waiting stations may only read their status and leave |
+| API5 Broken function level authorization | there are no administrative endpoints for stations; everything that changes the server is a command on the server. Waiting stations may only read their status, move to an ML-DSA-87 key and leave |
 | API6 Unrestricted access to sensitive business flows | joining needs an invitation; contributing and reporting are limited per station, and their influence on models is capped by trust and by one vote per station |
 | API7 Server side request forgery | the server never makes outgoing requests; it can run in a network without a route to the internet |
 | API6 (addition) | which client versions may take part is a configured list; it keeps incompatible versions out, but a header proves nothing, so admission rests on invitations and keys ([client-admission.md](client-admission.md)) |
@@ -67,7 +69,11 @@ are reported privately, see [SECURITY.md](../SECURITY.md).
 
 ## Known limits
 
-- The server key cannot be rotated yet. Losing it means every station accepts a new key by hand.
+- A server key cannot be rotated within its algorithm yet. Losing it means every station accepts a new key by hand.
+- The step from the Ed25519 key to the ML-DSA-87 key is signed with Ed25519, on both sides. It is safe as long as
+  Ed25519 is; whoever could forge it while a station moves could give it another server key or take the station
+  over. A station that joins new with ML-DSA-87 depends on Ed25519 only as far as its user compares nothing but the
+  Ed25519 fingerprint.
 - Feature version 1 does not yet relate the features to the turntable profile, so weights of very different
   chains combine less well; that limits the benefit, not the safety.
 - Everything the hub combines is the stations' own word, and automatic trust is a heuristic that consistency can

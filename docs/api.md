@@ -22,9 +22,9 @@ minimal station in Go that uses all of them.
   by the code, people read the message.
 - **The client names itself.** Every request carries `Vinyl-Mind-Client: <name>/<version>`, for example
   `vinyl-check/1.2.0`. A server may accept only some clients and versions (`GET /v1/server` lists them); others get
-  `403 client_not_accepted` everywhere except `GET /v1/me` and `DELETE /v1/me`, so that a station can tell its user to
-  update. The header is not signed and proves nothing about the software: it keeps out versions the hub cannot
-  combine.
+  `403 client_not_accepted` everywhere except `GET /v1/me`, `PUT /v1/me/key` and `DELETE /v1/me`, so that a station
+  can tell its user to update. The header is not signed and proves nothing about the software: it keeps out versions
+  the hub cannot combine.
 - **Not for browsers.** There are no CORS headers, and every answer says `nosniff`, `no-store`, no framing and no
   referrer.
 - **Profile IDs** are chosen by the station at random: 16 to 64 characters of `A–Z a–z 0–9 _ -`, at least 128
@@ -35,9 +35,10 @@ minimal station in Go that uses all of them.
 | Request | Who | Purpose |
 |---|---|---|
 | `GET /healthz` | anyone | liveness for the proxy and the container |
-| `GET /v1/server` | anyone | server key and what the server accepts |
+| `GET /v1/server` | anyone | server keys and what the server accepts |
 | `POST /v1/join` | a new station | register the station's key |
 | `GET /v1/me` | station, also while waiting | status and everything the server holds from this station |
+| `PUT /v1/me/key` | station with an Ed25519 key, also while waiting | replace the key with an ML-DSA-87 key |
 | `DELETE /v1/me` | station, also while waiting | leave: the key and everything sent with it are deleted |
 | `PUT /v1/profiles/{profile}` | active station | replace the contribution of one profile |
 | `DELETE /v1/profiles/{profile}` | active station | withdraw the contribution of one profile |
@@ -53,6 +54,10 @@ minimal station in Go that uses all of them.
   "name": "vinyl-mind", "version": "0.1.0",
   "public_key": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
   "fingerprint": "SHA256:If4x36FUomFia/hUBG/SJxt77UtqvkWqWId+9H+XIbk",
+  "keys": [
+    {"alg": "EdDSA", "public_key": "11qYAYKx…", "fingerprint": "SHA256:If4x36FU…"},
+    {"alg": "ML-DSA-87", "public_key": "<3456 characters>", "fingerprint": "SHA256:…", "succession": "<JWS>"}
+  ],
   "join": "approval",
   "feature_versions": [1],
   "clients": ["vinyl-check/1.2.*"], "detector_versions": ["1"],
@@ -61,18 +66,24 @@ minimal station in Go that uses all of them.
 }
 ```
 
-A station shows the fingerprint when it first connects, so that the user can compare it with the one the
-operator publishes, and keeps the key.
+A station shows the fingerprint when it first connects, so that the user can compare it with the one the operator
+publishes, and keeps the key. `keys` lists the server's keys, and with them the algorithms a station's key may have; a
+station takes the strongest it can do (`spec/signing.md`). `public_key` and `fingerprint` at the top are always the
+Ed25519 key, for stations that know nothing else. `succession` is that key's statement that the ML-DSA-87 key is the
+same server's. When the operator no longer accepts Ed25519 (`[signatures] ed25519 = "off"`), `keys` does not list it.
 `clients` and `detector_versions` are what the server accepts; empty lists mean everything. `connect_url`, when
-present, is where a station connects by signing in (`docs/connect.md`). It checks `public_key` against `fingerprint`. `time` lets it notice a wrong
-clock before its signed requests are refused as stale. `join` is `approval` (a station without invitation waits
-for the operator) or `invitation` (a code is required).
+present, is where a station connects by signing in (`docs/connect.md`). It checks `public_key` against `fingerprint`.
+`time` lets it notice a wrong clock before its signed requests are refused as stale. `join` is `approval` (a station
+without invitation waits for the operator) or `invitation` (a code is required).
 
 ### `POST /v1/join`
 
 ```json
-{"public_key": "<base64url, 32 bytes>", "invitation": "<code, optional>", "binding": "<JWS, optional>"}
+{"alg": "ML-DSA-87", "public_key": "<base64url>", "invitation": "<code, optional>", "binding": "<JWS, optional>"}
 ```
+
+`alg` is one of the algorithms in `keys` of `GET /v1/server`; without it the key is an Ed25519 key. A server before
+version 0.2 refuses the field, so a station sends it only to a server that lists `keys`.
 
 `binding` comes from an account service that handed out the invitation (`docs/connect.md`); it is required for
 invitations created with `-bound`.
@@ -83,7 +94,7 @@ refused (`400 bad_key`).
 
 | Status | Body or error code | Meaning |
 |---|---|---|
-| 201 | `{"station": "<fingerprint>", "status": "active" \| "pending", "server": "<fingerprint>"}` | joined |
+| 201 | `{"station": "<fingerprint>", "alg": "ML-DSA-87", "status": "active" \| "pending", "server": "<fingerprint>"}` | joined; `server` is the fingerprint of the server's key of the same algorithm |
 | 200 | same | this key had joined before (safe to retry) |
 | 403 | `invitation_invalid` | unknown, used up, expired or revoked code |
 | 403 | `invitation_required` | the server only admits stations with a code |
@@ -91,6 +102,9 @@ refused (`400 bad_key`).
 | 403 | `binding_required` | the invitation is valid only with a binding from the account service |
 | 403 | `binding_invalid` | the binding is not signed by a known key, expired, or names another station or invitation |
 | 403 | `revoked` | this key was revoked; a station must create a new key to join again |
+| 403 | `signature_retired` | the operator admits no new stations with an Ed25519 key: update the software |
+| 409 | `key_in_use` | this key belonged to a station that has replaced it: create a new key |
+| 422 | `invalid` | among others: the server does not know the algorithm in `alg` |
 | 429 | `rate_limited` | too many joins from this address (`Retry-After`) |
 | 429 | `join_limit` | the server admits no more new stations today, or this key has come back five times today (`Retry-After`); counted inside the join, so that parallel joins cannot slip past it |
 
@@ -101,7 +115,7 @@ the key with its age; a key may come back five times a day, then `join_limit`.
 
 ```json
 {
-  "station": "SHA256:…", "status": "active", "joined_at": 1793000000, "approved_at": 1793000000,
+  "station": "SHA256:…", "alg": "ML-DSA-87", "status": "active", "joined_at": 1793000000, "approved_at": 1793000000,
   "profiles": [{"profile_id": "…", "feature_version": 1, "detector_version": "1",
                 "chain_class": "turntable_interface.mc", "kinds": ["click", "tick"], "received_at": 1793000000}],
   "reports": [{"profile_id": "…", "model_version": 12, "verdict": "not_worse", "adopted": true,
@@ -110,6 +124,26 @@ the key with its age; a key may come back five times a day, then `join_limit`.
 ```
 
 Only the station's own data. There is no endpoint that shows one station anything about another.
+
+### `PUT /v1/me/key`
+
+```json
+{"alg": "ML-DSA-87", "public_key": "<base64url>", "proof": "<base64url>"}
+```
+
+Replaces the Ed25519 key of a station with an ML-DSA-87 key. The request is signed with the old key, `proof` with the
+new one ([what it signs, and what a station does when the answer is
+lost](../spec/signing.md#from-one-station-key-to-the-next)). The station stays the same one, with its trust, its
+account and everything it sent.
+
+| Status | Body or error code | Meaning |
+|---|---|---|
+| 200 | `{"station": "<new fingerprint>", "alg": "ML-DSA-87", "status": …, "server": "<fingerprint>"}` | from now on only the new key is known |
+| 400 | `bad_key` | the public key is not a key of the algorithm |
+| 403 | `bad_proof` | the proof is not the new key's signature for this change on this server |
+| 409 | `key_current` | the station already has an ML-DSA-87 key |
+| 409 | `key_in_use` | the new key belongs, or belonged, to a station: create another one |
+| 422 | `invalid` | `alg` is not `ML-DSA-87`, or the body has another form |
 
 ### `PUT /v1/profiles/{profile}`
 
@@ -149,7 +183,8 @@ still published: a withdrawal does not bring an older model back. The response h
 `If-None-Match` the server answers `304 Not Modified` when neither the published model nor the candidate changed,
 so a station can poll often at no cost.
 
-The model itself is the JWS in `jws` (see `spec/signing.md`). A station verifies it with the accepted server key
+The model itself is the JWS in `jws` (see `spec/signing.md`), signed with the server's key of the algorithm the
+station's own key has, as is `state_jws`. A station verifies it with the accepted server key
 before it parses the payload, and checks the payload against `spec/v1/global-model.schema.json`. `state_jws` is
 the hub's signed statement about the entry (`typ` `vinyl-mind-state+json`, payload `spec`
 `vinyl-mind/model-state`, `server`, `version`, `status`, `published_at`, `withdrawn_at`, `seq`, `at`), so that a
@@ -187,6 +222,7 @@ A profile does not need a contribution of its own to report: a station may use g
 | 401 | `unknown_key` | the key has not joined (or the station left): join again |
 | 403 | `pending` | waiting for the operator's approval: try later |
 | 403 | `revoked` | the operator revoked the key: stop, tell the user. Leaving (`DELETE /v1/me`) is refused too: what the station sent is already deleted, and the key stays on record so that it cannot join again |
+| 403 | `signature_retired` | the operator no longer accepts Ed25519 keys and this station did not move in time: update the software and connect again |
 | 400 | `bad_client` | the `Vinyl-Mind-Client` header is missing or not `name/version` |
 | 403 | `client_not_accepted` | this version is not accepted (any more): tell the user to update |
 | 429 | `rate_limited` | too many requests: wait as `Retry-After` says (address limits count per IPv4 address or IPv6 /64) |

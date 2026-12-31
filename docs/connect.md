@@ -15,7 +15,8 @@ or a station's own signed request. A hub without accounts (self-hosted) simply h
 join with an invitation code as before.
 
 Standards: OAuth 2.0 authorization code with PKCE for native apps (RFC 6749, RFC 7636, RFC 8252), device
-authorization grant (RFC 8628), JWS compact serialisation with EdDSA (RFC 7515, RFC 8037).
+authorization grant (RFC 8628), JWS compact serialisation with ML-DSA-87 (RFC 7515, RFC 9964) or, from before, EdDSA
+(RFC 8037).
 
 ## Discovery
 
@@ -53,7 +54,7 @@ sequenceDiagram
     Hub-->>St: active
 ```
 
-1. The station has (or creates) its Ed25519 key pair for this hub (`spec/signing.md`). It creates `state` (16 random
+1. The station has (or creates) its key pair for this hub (`spec/signing.md`). It creates `state` (16 random
    bytes, base64url) and `code_verifier` (32 random bytes, base64url), and `code_challenge =
    base64url(SHA-256(code_verifier))`. It listens on `127.0.0.1` (or `[::1]`) on a free port.
 2. It opens the system browser at `connect_url` with these query parameters (all URL-encoded; the fingerprint
@@ -136,6 +137,10 @@ Success, `200`, with `Cache-Control: no-store`:
  "server_fingerprint": "SHA256:p7xkFojVrEYTqJM6C12dyCh0SJAlxg+wN8VUSSa2auo"}
 ```
 
+`server_fingerprint` is the hub's Ed25519 key, which every station knows how to check. A station that uses the
+hub's ML-DSA-87 key accepts it as well when that Ed25519 key signed the succession to the key the station accepted
+(`spec/signing.md`).
+
 The invitation is a secret: delivered once, never logged by the account service or the station, never put into a
 URL. The station checks that `server_url` is its configured hub and `server_fingerprint` the key it accepted from
 `GET /v1/server`, and stops otherwise.
@@ -165,10 +170,13 @@ The account service signs, for every invitation it hands out, which station key 
 serialisation, as for models (`spec/signing.md`):
 
 ```
-base64url(header) . base64url(payload) . base64url(Ed25519 signature over "header.payload")
+base64url(header) . base64url(payload) . base64url(signature over "header.payload")
 ```
 
-- header: `{"alg": "EdDSA", "typ": "vinyl-mind-binding+json", "kid": "SHA256:<fingerprint of the account service's key>"}`
+- header: `{"alg": "ML-DSA-87", "typ": "vinyl-mind-binding+json", "kid": "SHA256:<fingerprint of the account service's
+  key>"}`. `alg` is the algorithm of the account service's key, `EdDSA` for one from before; a binding has at most
+  8192 characters. The hub verifies with the algorithm of the key in its configuration. The key of the account service
+  and the key of a station need not have the same algorithm
 - payload:
 
   | Field | Value |
@@ -188,7 +196,7 @@ refused for a while (`join_limit`, up to an hour).
 `POST /v1/join` as in `docs/api.md`, with the binding:
 
 ```json
-{"public_key": "<base64url>", "invitation": "…", "binding": "<JWS>"}
+{"alg": "ML-DSA-87", "public_key": "<base64url>", "invitation": "…", "binding": "<JWS>"}
 ```
 
 Before the invitation is used up, the hub checks, in this order: the JWS has three parts and the expected header;
@@ -212,8 +220,11 @@ All other answers of `POST /v1/join` stay as they are. A refused join never uses
 - The account service keeps its signing key outside its database (an environment file), so that a database or
   backup leak does not give it away. If the account service is broken into anyway, the damage is the codes in the
   pool, each revocable.
-- Rotating the account service's key: add the new public key to `binding_keys`, switch, remove the old one.
-- `vinyl-mind stations -json` shows `account` per station. Disconnecting one station:
+- Rotating the account service's key, also from Ed25519 to ML-DSA-87: add the new public key to `binding_keys`,
+  switch, remove the old one after seven days.
+- `vinyl-mind stations -json` shows `account` per station, `fingerprint` (the key it joined with, the one the binding
+  names) and `key_fingerprint` (the key it uses now). The two differ once a station has replaced its key; an account
+  service compares the first and shows the second. Disconnecting one station:
   `revoke-invitation-stations <invitation id>`. Closing or blocking an account: `revoke-account <account>`, which
   revokes all its stations and deletes what they sent.
 - Limits on the account side: at most 3 connected stations per account and 3 connections in 30 days; on the hub
@@ -228,5 +239,6 @@ outgoing connection.
 
 ## Not part of this
 
-Rotating station keys and detecting cloned keys by a request counter are not part of version 1. A station that
-wants a new key connects again; the account service then disconnects the old one.
+Detecting cloned keys by a request counter. A station moves from Ed25519 to ML-DSA-87 by itself
+(`PUT /v1/me/key`), without the account service. One that wants a new key for another reason connects again; the
+account service then disconnects the old one.

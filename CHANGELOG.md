@@ -3,6 +3,30 @@
 Versions of the server. The specification has its own versions (feature versions in `spec/`); a server release
 names the feature versions it accepts.
 
+## 0.2.0 – unreleased
+
+Signatures that a quantum computer does not break, schema 5. Stations of vinyl-check before 1.8 go on unchanged.
+
+- **ML-DSA-87 (FIPS 204)** next to Ed25519, for stations, for the server and for account services
+  ([spec/signing.md](spec/signing.md)). The server has a key of each; `GET /v1/server` lists them in `keys`, a new
+  station takes the strongest it can do, and it gets models and states signed with the server key of its own
+  algorithm. The algorithm belongs to the key: nothing negotiates it, no message names it, there is no way back.
+- **Moving.** The Ed25519 server key signs a statement that names the ML-DSA-87 key (*succession*), so that a station
+  accepts it without asking its user again. `PUT /v1/me/key` replaces a station's Ed25519 key; the station keeps its
+  trust, its account and everything it sent. Models from before get their second signature at the first start.
+- **`[signatures] ed25519`**: `"on"` (default), `"existing"` (no new stations with Ed25519) or `"off"`. New answers
+  `signature_retired`, `key_current`, `key_in_use`, `bad_proof`.
+- **Operator.** `server-key.pem` holds both keys; **renew every copy of it after the first start**. The server does
+  not start with a file that lacks the ML-DSA-87 key its database knows; `init -replace-lost-key` is for a key that
+  is lost for good. `fingerprint` prints a second line. `stations` shows the algorithm; with `-json`, `fingerprint`
+  is the key a station joined with, `key_fingerprint` the one it uses now. `vinyl_mind_station_keys{alg}` in
+  `status -prom`. `binding_keys` takes keys of both algorithms.
+- `tools/probe` signs with ML-DSA-87 where the server offers it, checks the succession, and shows whether the proxy
+  lets a signature of 6 KiB through.
+- Test vectors in [spec/signing-vectors.json](spec/signing-vectors.json).
+- An unusable entry of `binding_keys` is reported by its place and length, no longer with its value: somebody may have
+  pasted a private key.
+
 ## 0.1.8 – 2026-10-27
 
 The findings of the security review of 26 October 2026 (hub protocol and aggregation), schema 4.

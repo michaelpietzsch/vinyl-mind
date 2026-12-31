@@ -37,7 +37,7 @@ Paths and secrets come from the environment:
 
 | Variable | Meaning |
 |---|---|
-| `VINYL_MIND_DATA_DIR` | database and server key (`/data` in the container) |
+| `VINYL_MIND_DATA_DIR` | database and server keys (`/data` in the container) |
 | `VINYL_MIND_CONFIG` | path of the TOML file |
 | `VINYL_MIND_DATABASE_URL` | `postgres://…` to use PostgreSQL instead of SQLite; nothing else changes. `sqlite://<path>` takes the path literally, without query parameters |
 | `VINYL_MIND_ADMIN_TOKEN` | at least 32 characters; switches on the read-only overview at `/admin` |
@@ -95,9 +95,11 @@ certificate. `GET /healthz` is for the proxy and the container.
 
 `go run ./tools/probe -url https://vinyl-mind.example.org -fingerprint SHA256:…` checks a running server the way
 a station reaches it: the server key and the clock, security headers and HSTS, that `/admin` and `/healthz` are
-blocked at the proxy, that unsigned and unknown requests and oversized bodies are refused. With
+blocked at the proxy, that unsigned and unknown requests and oversized bodies are refused, that the ML-DSA-87 key is
+the same server's, and that the proxy lets the 6 KiB header of an ML-DSA-87 signature through. With
 `-invitation <code>` (from `vinyl-mind invite -uses 1 -days 1`) it also joins, makes signed requests with a query
-and leaves again, which deletes the test station; only this shows that the proxy passes path and body unchanged.
+and leaves again, which deletes the test station; only this shows that the proxy passes path and body unchanged. `-move`
+joins with an Ed25519 key and replaces it on the way.
 
 ## Daily work
 
@@ -105,10 +107,10 @@ Everything that changes the server is a command; over the network nothing can be
 
 | Command | |
 |---|---|
-| `vinyl-mind fingerprint` | the server key's fingerprint, to publish |
+| `vinyl-mind fingerprint` | the fingerprints of the server keys, to publish: the Ed25519 key's in the first line, then `ML-DSA-87` and that key's |
 | `vinyl-mind invite -uses 1 -days 14` | a new invitation code, shown once and kept only as a hash |
 | `vinyl-mind invitations`, `revoke-invitation <id>` | list and revoke codes |
-| `vinyl-mind stations` | stations with status, trust, profiles, last contact, and since when the last combination that used the station found it far (*far since*): an anchor in that state decides nothing until a combination finds it in line again |
+| `vinyl-mind stations` | stations with the algorithm of their key, status, trust, profiles, last contact, and since when the last combination that used the station found it far (*far since*): an anchor in that state decides nothing until a combination finds it in line again |
 | `vinyl-mind approve <fingerprint>` | admit a waiting station (`join_mode = "approval"`) |
 | `vinyl-mind revoke <fingerprint>` | revoke a key and delete what the station sent |
 | `vinyl-mind trust <fingerprint> <0..1\|auto>` | set a station's trust as the operator: 1 makes it an **anchor**, the reference every other station is held to and the word that publishes models; `auto` hands it back to the automatic trust. Either lifts the doubt about a station found far (*far since*): the operator has looked. Mark at least one station you know before anything is combined: without an anchor there is no model ([aggregation.md](aggregation.md)) |
@@ -124,7 +126,8 @@ Everything that changes the server is a command; over the network nothing can be
 | `vinyl-mind events [-n 50]` | the event log: joins and departures, trust changes with their reasons, anchors far from the other anchors (`anchor_demoted`, `anchor_far`), group states, candidates, publications and withdrawals, and the operator's own commands |
 | `vinyl-mind status [-prom]` | counts of stations by status and trust class, rows per table, models by status, the last combination and the state of every group, anchors and stations in doubt, joins and refusals of the last day; `-prom` writes the Prometheus text format for a textfile collector |
 
-In a container: `docker compose exec vinyl-mind vinyl-mind <command>`. With `-json`, `invite`, `invitations`,
+In a container: `docker compose exec vinyl-mind vinyl-mind <command>`. Commands that take a
+fingerprint also find a station by the key it joined with. With `-json`, `invite`, `invitations`,
 `stations` and `revoke-invitation-stations` write one JSON object per line to stdout and nothing else, for scripts
 such as an account service that hands out invitations; errors go to stderr with a non-zero exit code.
 
@@ -133,18 +136,41 @@ to `joins_per_day` (20) in total, gives all stations you have not vouched for to
 in equal parts ([aggregation.md](aggregation.md)), and lets only your anchors decide about publication. Mark the
 stations you know as anchors (`trust … 1`) before that; everything else follows from them.
 
-## The server key and backups
+## The server keys and backups
 
-`server-key.pem` in the data directory signs every global model.
+`server-key.pem` in the data directory holds the two keys that sign every global model: first the Ed25519 key, then
+the ML-DSA-87 key. The first start of version 0.2 adds the second one to the file of an older version; an older
+version reads the first and ignores the rest.
 
-- **If it is lost**, every station has to accept a new key explicitly; the server cannot prove it is the same one.
+- **If the file is lost**, every station has to accept a new key explicitly; the server cannot prove it is the same
+  one.
 - **If it leaks**, anyone can sign models in the server's name.
+- **After the first start of version 0.2, renew every copy of the file.** A copy from before lacks the ML-DSA-87
+  key. The server knows from its database that there was one and refuses to start with such a copy instead of making
+  another key, which every station that moved would refuse. If no copy with the key exists, `vinyl-mind init
+  -replace-lost-key` makes a new one; the stations that used the lost one then have to connect again.
 
-Back up the data directory with `vinyl-mind backup <dir>` (SQLite `VACUUM INTO` plus the key, both readable only by
+Back up the data directory with `vinyl-mind backup <dir>` (SQLite `VACUUM INTO` plus the key file, both readable only by
 the owner), encrypt the backup and keep it off the server. With PostgreSQL, use `pg_dump` for the database and copy
-the key file. Rotating the key is not supported yet (see the open points in the README).
+the key file. Rotating a key within its algorithm is not supported yet (see the open points in the README).
+
+## Ending Ed25519
+
+New stations sign with ML-DSA-87; stations that joined with Ed25519 move over by themselves once their software
+knows how and they are switched on. `vinyl-mind stations` shows the algorithm of every key, and `status -prom`
+counts them (`vinyl_mind_station_keys{alg="EdDSA"}`). `[signatures] ed25519` in the configuration ends it in two
+steps:
+
+1. `"existing"`: stations that have joined go on, new ones need ML-DSA-87.
+2. `"off"`, when no station you care about is left: Ed25519 keys get `403 signature_retired`. A station that comes
+   back later has to connect again and starts with a new key.
+
+The same goes for the account service (`docs/connect.md`): its key in `binding_keys` may be of either algorithm.
 
 ## Updates
+
+Version 0.2 brings the database to schema 5. It can go back to 0.1.8 only with the backup made before: stations that
+joined or moved with ML-DSA-87 since then are unknown to the old version and have to connect again.
 
 Before an update, back up with the running version (`vinyl-mind backup`, as in the example deploy); the new
 version brings the database to its schema at the first start, and the old version then refuses to start. `backup`
