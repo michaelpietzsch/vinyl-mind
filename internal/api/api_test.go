@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,7 +33,7 @@ type env struct {
 	srv   *Server
 	http  *httptest.Server
 	now   time.Time
-	made  int // stations so far, to give every other one the older kind of key
+	made  atomic.Int64 // stations so far, to give every other one the older kind of key
 }
 
 func newEnv(t *testing.T, edit func(*config.Config)) *env {
@@ -73,8 +74,7 @@ func serverKeys(ed *keys.Private) *keys.Server {
 // station returns a station that has not joined. Its key is of one kind and the other in turn, so that every test
 // with more than one station covers both, next to each other as they are during the change.
 func (e *env) station() *client.Station {
-	e.made++
-	return e.stationWith([]string{keys.EdDSA, keys.MLDSA87}[e.made%2])
+	return e.stationWith([]string{keys.EdDSA, keys.MLDSA87}[e.made.Add(1)%2])
 }
 
 func (e *env) stationWith(alg string) *client.Station {
@@ -88,7 +88,6 @@ func (e *env) stationWith(alg string) *client.Station {
 	return s
 }
 
-// active returns a station that joined with an invitation.
 // active returns a station that joined with an invitation, trusted by the operator: these tests are about the
 // protocol, and models only form around stations the operator trusts.
 func (e *env) active() *client.Station {
@@ -450,10 +449,16 @@ func TestAdmin(t *testing.T) {
 
 func TestClientAddressBehindProxy(t *testing.T) {
 	e := newEnv(t, func(c *config.Config) { c.TrustedProxies = []string{"127.0.0.1"} })
+	// The access is counted when the handler is done. The answer is larger than the server's buffer, so its head may
+	// arrive before that; its end does not.
+	done := func(resp *http.Response) {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
 	req, _ := http.NewRequest("GET", e.http.URL+"/v1/server", nil)
 	req.Header.Set("X-Forwarded-For", "198.51.100.7, 203.0.113.9")
 	resp, _ := http.DefaultClient.Do(req)
-	resp.Body.Close()
+	done(resp)
 	e.srv.Flush() // requests without a key are counted and written at the flush
 	log, _ := e.store.AccessLog(1)
 	if log[0].Address != "203.0.113.9" || log[0].N != 1 {
@@ -462,7 +467,7 @@ func TestClientAddressBehindProxy(t *testing.T) {
 	// The proxy's own request (a health check) carries no X-Forwarded-For and is the proxy's
 	req, _ = http.NewRequest("GET", e.http.URL+"/v1/server", nil)
 	resp, _ = http.DefaultClient.Do(req)
-	resp.Body.Close()
+	done(resp)
 	if resp.StatusCode != 200 {
 		t.Fatalf("no X-Forwarded-For behind a trusted proxy: %d", resp.StatusCode)
 	}
@@ -474,7 +479,7 @@ func TestClientAddressBehindProxy(t *testing.T) {
 	req, _ = http.NewRequest("GET", e2.http.URL+"/v1/server", nil)
 	req.Header.Set("X-Forwarded-For", "203.0.113.9")
 	resp, _ = http.DefaultClient.Do(req)
-	resp.Body.Close()
+	done(resp)
 	e2.srv.Flush()
 	if log, _ = e2.store.AccessLog(1); log[0].Address != "127.0.0.1" {
 		t.Fatalf("an untrusted peer's X-Forwarded-For must be ignored, got %q", log[0].Address)
